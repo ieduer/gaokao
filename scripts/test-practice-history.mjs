@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {attemptsFor,draftStore,remoteDrafts} from '../assets/js/practice-history.js';
+import {chatFor,attemptsFor,draftStore,remoteDrafts} from '../assets/js/practice-history.js';
 
 const op=(operationId,action,content,parentOperationId)=>({operationId,sessionKey:'s',scope:'a',siteKey:'gk',resourceKey:'question:r:1',action,content,parentOperationId,status:'succeeded'});
 test('identical originals keep distinct assessments and explicit links despite ordering',()=>{
@@ -91,4 +91,21 @@ test('when local writes fail the submitted id follows the input across edits and
     assert.equal(fresh.obsolete(fresh.current(key)),true);
     assert.equal(fresh.open(key),undefined);
   }
+});
+
+test('same account and question chat is restored in turn order, without duplicate local rows or archived grades',()=>{
+  const user=(id,content='同问')=>({id,role:'user',content});
+  const reply=id=>({id,role:'assistant',content:'同答'});
+  const archive={siteKey:'gk',recordKind:'conversation',sessionKey:'gk-r-q1',payload:{
+    messages:[user('a'),reply('b'),user('grade','(请批改我的答案)\n答案'),user('c'),reply('graded'),reply('d'),{id:'err',role:'system',content:'error'}],
+    meta:{replyTo:{graded:'grade',b:'a',d:'c'}}}};
+  const local=[{...reply('d'),captureScope:'me',content:'未裁剪文本'},{...user('e'),captureScope:'me'},{...user('f'),captureScope:'other'}];
+  const result=chatFor('r#1','me',[archive],local);
+  assert.deepEqual(result.map(m=>m.id),['a','b','c','d','e']);
+  assert.ok(result.every(m=>m.captureScope==='me'));
+  assert.equal(result[3].content,'未裁剪文本');
+  assert.equal(result[1].replyTo,'a');
+  assert.deepEqual(chatFor('r#1',null,[archive],[]),[]);
+  assert.deepEqual(chatFor('r#2','me',[archive],[]),[]);
+  assert.deepEqual(chatFor('r#1','me',[{...archive,siteKey:'other'},{...archive,recordKind:'progress'}],[]),[]);
 });

@@ -1,5 +1,34 @@
 // Read-only projection. A submission id, never the answer text, identifies an attempt.
 const marker = '(请批改我的答案)\n';
+// Only archives from this confirmed session may populate the current question.
+export function chatFor(key, scope, archives, local) {
+  if (!scope) return local;
+  const [record, index] = key.split('#');
+  const rows = new Map();
+  for (const item of archives) {
+    if (item?.siteKey !== 'gk' || item.recordKind !== 'conversation' ||
+        (item.sessionKey || item.recordKey) !== `gk-${record}-q${index}`) continue;
+    const {messages, meta} = item.payload || {};
+    if (!Array.isArray(messages)) continue;
+    const excluded = new Set();
+    let last;
+    for (const m of messages) {
+      if (!m?.id || !m.content || typeof m.content !== 'string') continue;
+      if (m.role === 'user') {
+        last = m.id;
+        if (m.content.startsWith(marker)) { excluded.add(m.id); continue; }
+      } else if (m.role === 'assistant') {
+        const replyTo = meta?.replyTo?.[m.id] || last;
+        if (!replyTo || excluded.has(replyTo)) continue;
+      } else continue;
+      rows.set(m.id, {id:m.id, captureScope:scope, role:m.role, content:m.content,
+        kind:'chat', createdAt:m.createdAt, replyTo:meta?.replyTo?.[m.id]});
+    }
+  }
+  for (const m of local) if (m?.captureScope === scope) rows.set(m.id, m);
+  return [...rows.values()];
+}
+
 export function attemptsFor(key, scope, operations, archives, local) {
   const [record, index] = key.split('#');
   const result = new Map(), requests = new Map(), replies = [], other = new Set();
@@ -294,5 +323,6 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     }
     box.hidden = false;
   }
-  return {signed,scope,prefix,same,confirm,read,load,show,history,drafts,active:()=>same()&&!checking};
+  const conversation = (key, local) => same() ? chatFor(key, scope, history.archives, local) : [];
+  return {signed,scope,prefix,same,confirm,read,load,show,history,drafts,conversation,active:()=>same()&&!checking};
 }

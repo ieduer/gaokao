@@ -1134,7 +1134,8 @@ function renderWorkpad() {
 
   // 对话：从存储里恢复
   state.conversationKey = `${identity.sourceRecordId}#${identity.sourceQIndex}`;
-  const messages = loadLocalChat(identity.sourceRecordId, identity.sourceQIndex);
+  const local = loadLocalChat(identity.sourceRecordId, identity.sourceQIndex);
+  const messages = workspace?.conversation(state.conversationKey, local) ?? local;
   state.conversations[state.conversationKey] = messages;
   renderChatMessages(messages);
   const ask = readDraft('ask:'+state.conversationKey, true);
@@ -2226,7 +2227,7 @@ function initCustomDialog() {
 }
 
 async function init() {
-  const {openWorkspace} = await import('./practice-history.js?v=20261226');
+  const {openWorkspace} = await import('./practice-history.js?v=20261226-chat');
   workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:refreshAfterRead});
   if (!workspace) return;
   state.identityAuthenticated = workspace.signed;
