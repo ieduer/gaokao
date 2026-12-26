@@ -66,3 +66,23 @@ test('a submit in one tab keeps other tabs’ answer and chat edits, even with t
     assert.equal(remoteDrafts([...edits,op('t',action,{text:'同文'})],'a','question:r:1').length,1);
   }
 });
+
+test('when local writes fail the submitted id follows the input across edits and restoration',()=>{
+  let n=0;
+  const store=()=>{
+    const map=new Map();
+    return {get length(){return map.size},key:i=>[...map.keys()][i],getItem:k=>map.get(k),
+      setItem:(k,v)=>map.set(k,v),removeItem:k=>map.delete(k)};
+  };
+  for (const key of ['answer:r#1','ask:r#1']) {
+    const disk=store(), backup=store(), open=()=>draftStore(disk,'owner:',()=>String(++n),backup);
+    const page=open();
+    page.write(key,'A',false,'first');
+    disk.setItem=()=>{throw Error('quota')};
+    assert.throws(()=>page.write(key,'B',false,'second'),/quota/);
+    assert.equal(page.current(key).operationId,'second');
+    assert.equal(open().open(key).text,'B');
+    assert.throws(()=>page.write(key,'',true),/quota/);
+    assert.equal(open().open(key).sent,true);
+  }
+});

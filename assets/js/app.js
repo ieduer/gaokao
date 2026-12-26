@@ -1780,12 +1780,13 @@ async function dispatchChat(userTurn) {
   }
   const context = detailedContext(captureScope);
   const askKey='ask:'+state.conversationKey;
-  const askId=readDraft(askKey)?.id;
+  const askRevision=readDraft(askKey);
+  const askId=askRevision?.id;
   const identity = questionIdentity(rec, qIndex);
   const conversationKey = `${identity.sourceRecordId}#${identity.sourceQIndex}`;
   const messages = state.conversations[conversationKey] || [];
   const turn=detailedMessage('user',userTurn,captureScope);turn.kind='chat';messages.push(turn);
-  const submissionCapture=detailedCapture('question.submit',{text:userTurn},{operationId:turn.id,parentOperationId:readDraft(askKey)?.operationId || '',occurredAt:turn.createdAt,status:'succeeded'},detailedContext(captureScope));
+  const submissionCapture=detailedCapture('question.submit',{text:userTurn},{operationId:turn.id,parentOperationId:askRevision?.text.trim()===userTurn ? askRevision.operationId : '',occurredAt:turn.createdAt,status:'succeeded'},detailedContext(captureScope));
   state.conversations[conversationKey] = messages;
   renderChatMessages(messages);
   saveLocalChat(identity.sourceRecordId, identity.sourceQIndex, messages);
@@ -1801,7 +1802,10 @@ async function dispatchChat(userTurn) {
     if(!submissionCapture)throw new Error('学习记录服务尚未就绪，请保留页面后重试');
     await submissionCapture.saved;
     if (!await confirmed()) return;
-    if (askId && askId===readDraft(askKey)?.id && writeDraft(askKey,'',true) && state.conversationKey===conversationKey) $("#chat-input").value='';
+    if (askId && askId===readDraft(askKey)?.id) {
+      writeDraft(askKey,'',true);
+      if (state.conversationKey===conversationKey) $("#chat-input").value='';
+    }
     const answer = await callAI(prompt, "chat", {requiresImage:questionRequiresImage(rec,qIndex),parentOperationId:turn.id,guard:confirmed,context});
     if (!currentPage()) return;
     thinking.remove();
@@ -1854,7 +1858,7 @@ async function gradeUserAnswer() {
   const messages = state.conversations[conversationKey] || [];
   const submission=detailedMessage('user',`(请批改我的答案)\n${originalAnswer}`,captureScope);
   messages.push(submission);
-  const submissionCapture=detailedCapture('answer.submit',{text:originalAnswer},{operationId:submission.id,parentOperationId:readDraft(field)?.operationId || '',occurredAt:submission.createdAt,status:'succeeded'},detailedContext(captureScope));
+  const submissionCapture=detailedCapture('answer.submit',{text:originalAnswer},{operationId:submission.id,parentOperationId:readDraft(field)?.text===originalAnswer ? readDraft(field).operationId : '',occurredAt:submission.createdAt,status:'succeeded'},detailedContext(captureScope));
   state.conversations[conversationKey] = messages;
   renderChatMessages(messages);
   saveLocalChat(identity.sourceRecordId, identity.sourceQIndex, messages);

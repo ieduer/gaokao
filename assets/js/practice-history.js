@@ -71,19 +71,23 @@ export function remoteDrafts(operations,scope,resourceKey) {
 
 // Each editor writes its own slot, superseding only the exact revision it opened.
 // A sibling edit stays available even after another tab submits the same text.
-export function draftStore(storage, prefix, uuid) {
-  const opened = new Map();
+export function draftStore(storage, prefix, uuid, backup) {
+  const opened = new Map(), pending = new Map();
   function heads(key) {
-    const name = prefix + 'draft:' + key + ':', rows = [], replaced = new Set();
-    for (let i=0;i<storage.length;i++) {
-      const k = storage.key(i);
-      if (!k?.startsWith(name)) continue;
-      const row = JSON.parse(storage.getItem(k));
-      if (!row?.id || typeof row.text !== 'string') continue;
-      rows.push(row);
-      if (row.parent) replaced.add(row.parent);
+    const name = prefix + 'draft:' + key + ':', rows = new Map(), replaced = new Set();
+    for (const store of [storage,backup]) {
+      try {
+        for (let i=0;i<store?.length;i++) {
+          const k = store.key(i);
+          if (!k?.startsWith(name)) continue;
+          const row = JSON.parse(store.getItem(k));
+          if (row?.id && typeof row.text === 'string') rows.set(k,row);
+        }
+      } catch { /* Storage can be disabled. Current edits remain in memory. */ }
     }
-    return rows.filter(r=>!replaced.has(r.id)).sort((a,b)=>b.time-a.time);
+    for (const [k,row] of pending) if (k.startsWith(name)) rows.set(k,row);
+    for (const row of rows.values()) if (row.parent) replaced.add(row.parent);
+    return [...rows.values()].filter(r=>!replaced.has(r.id)).sort((a,b)=>b.time-a.time);
   }
   function open(key) {
     const rows = heads(key);
@@ -100,8 +104,18 @@ export function draftStore(storage, prefix, uuid) {
       edit.parent = edit.row.id;
     }
     const row = {id:uuid(), operationId, text, sent, time:Date.now(), parent:edit.parent};
-    storage.setItem(prefix+'draft:'+key+':'+edit.slot, JSON.stringify(row));
+    // A quota failure must never change which operation a submit cites.
     edit.row = row;
+    const name = prefix+'draft:'+key+':'+edit.slot;
+    pending.set(name,row);
+    try {
+      storage.setItem(name,JSON.stringify(row));
+      pending.delete(name);
+      try { backup?.removeItem(name); } catch {}
+    } catch (error) {
+      try { backup?.setItem(name,JSON.stringify(row)); } catch {}
+      throw error;
+    }
     return row.id;
   }
   return {open, heads, write, current:key=>opened.get(key)?.row};
@@ -219,7 +233,9 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     history.loading=false;
     if (same()) refresh();
   }
-  const drafts = draftStore(storage, prefix, ()=>crypto.randomUUID());
+  let backup;
+  try { backup = window.sessionStorage; } catch {}
+  const drafts = draftStore(storage, prefix, ()=>crypto.randomUUID(), backup);
   function show(key, local, completed) {
     const box = document.getElementById('attempt-history');
     if (!same() || !box) return;
