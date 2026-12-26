@@ -63,18 +63,21 @@ test('record recovery is inline, quiet on success and single-flight on retry',as
   assert.doesNotMatch(html.slice(html.lastIndexOf('</footer>')),/learning-record-(status|retry)/);
   const init=app.slice(app.indexOf('function initDetailedCapture('),app.indexOf('function debounce('));
   const notice={hidden:true},message={},retry={hidden:true,addEventListener:(_,fn)=>retry.run=fn};
-  let emit,calls=0;
+  let emit,logout,calls=0;
   const service={onState:fn=>emit=fn,retry:async()=>{calls++;throw new Error('offline')}};
   vm.runInNewContext(init+';initDetailedCapture()',{
     document:{getElementById:id=>id.endsWith('notice')?notice:id.endsWith('retry')?retry:message},
-    window:{BdfzLearningRecords:service},readyCaptureScope:async()=>null
+    window:{BdfzLearningRecords:service,addEventListener:(name,fn)=>logout=fn},readyCaptureScope:async()=>null
   });
   for(const status of ['saved','saved_locally']){emit({status});assert(notice.hidden&&retry.hidden)}
   emit({status:'needs_attention',code:'LEARNING_LOGIN_REQUIRED'});assert(notice.hidden);
   emit({status:'unattributed'});assert(!notice.hidden&&retry.hidden);
   for(const status of ['pending','needs_attention','storage_error']){
     emit({status});assert(!notice.hidden&&!retry.hidden&&message.textContent);
+    const reason=message.textContent;
+    emit({status:'unattributed'});assert.equal(message.textContent,reason);assert(!retry.hidden);
   }
   await Promise.all([retry.run(),retry.run()]);assert.equal(calls,1);assert(!retry.disabled&&!retry.hidden);
   emit({status:'saved'});assert(notice.hidden&&retry.hidden&&!message.textContent);
+  emit({status:'needs_attention'});logout();assert(notice.hidden&&retry.hidden&&!message.textContent);
 });

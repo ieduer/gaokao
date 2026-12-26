@@ -204,6 +204,8 @@ function initDetailedCapture() {
    }
    if (!['pending', 'needs_attention', 'storage_error', 'unattributed'].includes(status)) return;
    if (code === 'LEARNING_RECORDER_NOT_READY') return;
+   // One drain may report an unrelated, unowned row after a failed save.
+   if (status === 'unattributed' && !notice.hidden && !retry.hidden) return;
    notice.hidden = false;
    retry.hidden = status === 'unattributed';
    message.textContent = ({
@@ -213,6 +215,7 @@ function initDetailedCapture() {
      unattributed: '本机记录未确认身份，不会自动归入账号。',
    })[status];
  }
+ window.addEventListener?.('bdfz:session-invalidated', () => show({code:'LEARNING_LOGIN_REQUIRED'}));
  service.onState(show);
  void readyCaptureScope(15000).catch(()=>{});
  retry?.addEventListener('click', async () => {
