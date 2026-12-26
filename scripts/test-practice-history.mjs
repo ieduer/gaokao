@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {attemptsFor,draftStore} from '../assets/js/practice-history.js';
+import {attemptsFor,draftStore,remoteDrafts} from '../assets/js/practice-history.js';
 
 const op=(operationId,action,content,parentOperationId)=>({operationId,sessionKey:'s',scope:'a',siteKey:'gk',resourceKey:'question:r:1',action,content,parentOperationId,status:'succeeded'});
 test('identical originals keep distinct assessments and explicit links despite ordering',()=>{
@@ -13,7 +13,11 @@ test('identical originals keep distinct assessments and explicit links despite o
     {role:'user',content:'讨论'},{role:'assistant',content:'答疑'}
   ]}};
   const rows=attemptsFor('r#1','a',ops,[archive],archive.payload.messages);
-  assert.deepEqual(rows.map(r=>r.reply),['批1','批2',undefined,'原批']);
+  assert.deepEqual(rows.map(r=>r.reply),['批1','批2',undefined,undefined]);
+  assert.equal(rows.at(-1).nearby,'原批');
+  archive.payload.messages[3].id='reply';
+  archive.payload.meta={replyTo:{reply:'old'}};
+  assert.equal(attemptsFor('r#1','a',ops,[archive],[]).at(-1).reply,'原批');
   assert.deepEqual(rows.map(r=>r.id),['1','2','3','old']);
 });
 
@@ -51,4 +55,14 @@ test('a legacy request must quote the submitted turn, never a regeneration or a 
   assert.equal(grade({...request,sessionKey:'other'}),undefined);
   assert.equal(grade({...request,content:{...request.content,prompt:prompt.replace('旧答','他答')}}),undefined);
   assert.equal(grade({...request,content:{...request.content,prompt:prompt.replace('请对学生当前的答案做批改','请重新给出本题')}}),undefined);
+});
+
+test('a submit in one tab keeps other tabs’ answer and chat edits, even with the same words',()=>{
+  for (const [kind,action] of [['student_answer','answer.submit'],['student_chat_draft','question.submit']]) {
+    const edit=(id,text,sessionKey,revisesOperationId)=>({...op(id,'draft.edit',{text}),context:{contentOrigin:kind},sessionKey,revisesOperationId});
+    const edits=[edit('a','旧','p1'),edit('b','同文','p1','a'),edit('c','同文','p2'),op('s',action,{text:'同文'},'b')];
+    assert.deepEqual(remoteDrafts(edits.reverse(),'a','question:r:1'),[{kind,text:'同文'}]);
+    assert.deepEqual(remoteDrafts(edits,'b','question:r:1'),[]);
+    assert.equal(remoteDrafts([...edits,op('t',action,{text:'同文'})],'a','question:r:1').length,1);
+  }
 });

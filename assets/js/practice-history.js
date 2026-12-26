@@ -31,24 +31,42 @@ export function attemptsFor(key, scope, operations, archives, local) {
     const row = request && result.get(request.parentOperationId);
     if (row && row.session === request.sessionKey && row.session === reply.sessionKey) row.reply = reply.content.text;
   }
-  const add = (messages, source) => {
+  const add = (messages, source, links={}) => {
     if (!Array.isArray(messages)) return;
     messages.forEach((m, i) => {
       if (m?.role !== 'user' || typeof m.content !== 'string' || !m.content.startsWith(marker) || m.kind === 'chat') return;
       const id = m.id || source + '-' + i;
       if (other.has(id)) return;
       const row = result.get(id) || {id, text:m.content.slice(marker.length), at:m.createdAt};
+      const paired = messages.find(n=>n?.role==='assistant' && (n.replyTo || links?.[n.id])===id);
+      if (!row.reply && paired) row.reply = paired.content;
       const next = messages[i+1];
-      if (!row.reply && next?.role === 'assistant' && (!next.replyTo || next.replyTo === id)) row.reply = next.content;
+      if (!row.reply && next?.role==='assistant' && !next.replyTo && !links?.[next.id]) row.nearby = next.content;
       result.set(id, row);
     });
   };
   for (const item of archives) {
     if (item.siteKey === 'gk' && item.recordKind === 'conversation' &&
-        (item.sessionKey || item.recordKey) === `gk-${record}-q${index}`) add(item.payload?.messages, 'archive-' + item.id);
+        (item.sessionKey || item.recordKey) === `gk-${record}-q${index}`) add(item.payload?.messages, 'archive-' + item.id, item.payload?.meta?.replyTo);
   }
   add(local, 'local');
   return [...result.values()].sort((a,b) => (Date.parse(a.at)||0) - (Date.parse(b.at)||0));
+}
+
+// The same question can be edited in many tabs. A submission consumes only
+// the exact saved revision it cites. Old unlinked saves stay available.
+export function remoteDrafts(operations,scope,resourceKey) {
+  const revisions = new Map(), consumed = new Set();
+  for (const op of operations) {
+    if (!scope || op.scope!==scope || op.siteKey!=='gk' || op.resourceKey!==resourceKey || !op.operationId) continue;
+    const kind = op.action==='answer.save' ? 'student_answer' : op.context?.contentOrigin;
+    if (['answer.save','draft.edit'].includes(op.action) && ['student_answer','student_chat_draft'].includes(kind)) {
+      revisions.set(op.operationId, {kind,text:op.content?.text});
+      if (op.revisesOperationId) consumed.add(op.revisesOperationId);
+    }
+    if (['answer.submit','question.submit'].includes(op.action) && op.parentOperationId) consumed.add(op.parentOperationId);
+  }
+  return [...revisions].filter(([id,row])=>row.text&&!consumed.has(id)).map(([,row])=>row);
 }
 
 // Each editor writes its own slot, superseding only the exact revision it opened.
@@ -73,7 +91,7 @@ export function draftStore(storage, prefix, uuid) {
     opened.set(key, {slot:uuid(), parent:row?.id, row});
     return row;
   }
-  function write(key, text, sent = false) {
+  function write(key, text, sent = false, operationId = '') {
     if (!opened.has(key)) open(key);
     const edit = opened.get(key);
     // Once committed, leave the link to its parent intact on further edits.
@@ -81,7 +99,7 @@ export function draftStore(storage, prefix, uuid) {
       edit.slot = uuid();
       edit.parent = edit.row.id;
     }
-    const row = {id:uuid(), text, sent, time:Date.now(), parent:edit.parent};
+    const row = {id:uuid(), operationId, text, sent, time:Date.now(), parent:edit.parent};
     storage.setItem(prefix+'draft:'+key+':'+edit.slot, JSON.stringify(row));
     edit.row = row;
     return row.id;
@@ -220,19 +238,14 @@ export async function openWorkspace({ready, invalidate, refresh}) {
       add('h4', '第 '+(i+1)+' 次'+(Number.isFinite(at)?' · '+new Date(at).toLocaleString('zh-CN'):''));
       add('p','原答\n'+row.text);
       add('p', row.reply ? '批阅完成\n'+row.reply : '暂无可核对的批阅结果');
+      if (!row.reply && row.nearby) add('p','相邻回复（对应关系待核对）\n'+row.nearby);
     }
     const resourceKey='question:'+key.replace('#',':');
-    const recent = new Map();
-    for (const op of [...history.operations].sort((a,b)=>(Date.parse(a.occurredAt)||0)-(Date.parse(b.occurredAt)||0))) {
-      if (op.resourceKey!==resourceKey) continue;
-      const type = op.context?.contentOrigin;
-      if (op.action==='draft.edit' && ['student_answer','student_chat_draft'].includes(type)) recent.set(type,op.content?.text);
-      if (op.action==='answer.save') recent.set('student_answer',op.content?.text);
-      if (op.action==='answer.submit') recent.delete('student_answer');
-      if (op.action==='question.submit') recent.delete('student_chat_draft');
-    }
     if (history.after===null) {
-      for (const [type,text] of recent) if (text) add('p', (type==='student_answer'?'账号作答草稿':'账号提问草稿')+'\n'+text);
+      for (const row of remoteDrafts(history.operations,scope,resourceKey)) {
+        const label = row.kind==='student_answer'?'账号作答草稿':'账号提问草稿';
+        add('p', label+'（保存版本）\n'+row.text);
+      }
     }
     if (progress?.text) add('p','账号最近保存的答案\n'+progress.text);
     for (const [type,label] of [['answer','作答'],['ask','提问']]) {

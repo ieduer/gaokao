@@ -121,14 +121,15 @@ function detailedCapture(action,content,options={},context=detailedContext()) {
   saved.catch(()=>{});return {operation,saved};
 }
 let detailedDraftChain=Promise.resolve();
-function detailedDraft(text,kind,inputType='') {
+function detailedDraft(text,kind,inputType='',prior) {
  const run=context=>{
   const key=[context.captureScope,context.sessionKey,context.resourceKey,kind].join(':');
-  const capture=detailedCapture('draft.edit',{text,inputType},{contentOrigin:kind,revisesOperationId:lastDetailedDrafts.get(key)||''},context);
+  const capture=detailedCapture('draft.edit',{text,inputType},{contentOrigin:kind,revisesOperationId:prior ?? lastDetailedDrafts.get(key) ?? ''},context);
   if(capture)lastDetailedDrafts.set(key,capture.operation.operationId);
+  return capture?.operation.operationId;
  };
  const initial=detailedContext();
- if(initial.captureScope){run(initial);return;}
+ if(initial.captureScope)return run(initial);
  // Serialized so revision links keep their order while an early draft waits for the recorder scope.
  detailedDraftChain=detailedDraftChain.then(()=>readyCaptureScope(1500)).then(scope=>run({...initial,captureScope:scope}),()=>run(initial));
 }
@@ -189,6 +190,10 @@ function escapeHtml(s) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function answerStorageKey(recordId, qIndex) {
+  return 'answer:'+recordId+'#'+qIndex;
 }
 
 function chatStorageKey(recordId, qIndex) {
@@ -471,18 +476,18 @@ function readDraft(field, open=false) {
   catch { return null; }
 }
 
-function writeDraft(field, text, sent=false) {
+function writeDraft(field, text, sent=false, operationId) {
   if (!workspace?.same()) return false;
-  try { workspace.drafts.write(field, text, sent); return true; }
+  try { workspace.drafts.write(field, text, sent, operationId); return true; }
   catch { flashStatus("本机保存失败，请先复制草稿"); return false; }
 }
 
 function loadLocalAnswer(recordId, qIndex, open=false) {
-  return readDraft('answer:'+recordId+'#'+qIndex, open)?.text || '';
+  return readDraft(answerStorageKey(recordId,qIndex), open)?.text || '';
 }
 
 function saveLocalAnswer(recordId, qIndex, text) {
-  return writeDraft('answer:'+recordId+'#'+qIndex, text);
+  return writeDraft(answerStorageKey(recordId,qIndex), text);
 }
 
 function loadLocalChat(recordId, qIndex) {
@@ -1780,7 +1785,7 @@ async function dispatchChat(userTurn) {
   const conversationKey = `${identity.sourceRecordId}#${identity.sourceQIndex}`;
   const messages = state.conversations[conversationKey] || [];
   const turn=detailedMessage('user',userTurn,captureScope);turn.kind='chat';messages.push(turn);
-  const submissionCapture=detailedCapture('question.submit',{text:userTurn},{operationId:turn.id,occurredAt:turn.createdAt,status:'succeeded'},detailedContext(captureScope));
+  const submissionCapture=detailedCapture('question.submit',{text:userTurn},{operationId:turn.id,parentOperationId:readDraft(askKey)?.operationId || '',occurredAt:turn.createdAt,status:'succeeded'},detailedContext(captureScope));
   state.conversations[conversationKey] = messages;
   renderChatMessages(messages);
   saveLocalChat(identity.sourceRecordId, identity.sourceQIndex, messages);
@@ -1849,7 +1854,7 @@ async function gradeUserAnswer() {
   const messages = state.conversations[conversationKey] || [];
   const submission=detailedMessage('user',`(请批改我的答案)\n${originalAnswer}`,captureScope);
   messages.push(submission);
-  const submissionCapture=detailedCapture('answer.submit',{text:originalAnswer},{operationId:submission.id,occurredAt:submission.createdAt,status:'succeeded'},detailedContext(captureScope));
+  const submissionCapture=detailedCapture('answer.submit',{text:originalAnswer},{operationId:submission.id,parentOperationId:readDraft(field)?.operationId || '',occurredAt:submission.createdAt,status:'succeeded'},detailedContext(captureScope));
   state.conversations[conversationKey] = messages;
   renderChatMessages(messages);
   saveLocalChat(identity.sourceRecordId, identity.sourceQIndex, messages);
@@ -1971,7 +1976,8 @@ async function archiveConversation(identity = currentQuestionIdentity(), provide
     summary: messages[messages.length - 1]?.content?.slice(0, 120) || "高考对话",
     sourceUrl: window.location.href,
     messages: [...combined.values()].map(m => ({ id:m.id, role:m.role, content:m.content, createdAt:m.createdAt })),
-    meta: { recordId: identity.sourceRecordId, qIndex },
+    meta: { recordId: identity.sourceRecordId, qIndex,
+      replyTo: {...archive?.payload?.meta?.replyTo,...Object.fromEntries([...combined.values()].filter(m=>m.replyTo).map(m=>[m.id,m.replyTo]))} },
   })?.catch?.(() => {});
 }
 
@@ -2052,17 +2058,17 @@ function initWorkpadBindings() {
   const answerInput = $("#user-answer");
   answerInput?.addEventListener("input", (e) => {
     if (!state.currentRecord || !currentPage()) return;
-    const identity = currentQuestionIdentity();
-    if (saveLocalAnswer(identity.sourceRecordId, identity.sourceQIndex, e.target.value)) flashStatus("草稿已保存到本机");
-    detailedDraft(e.target.value,'student_answer',e.inputType || '');
+    const field = 'answer:'+state.conversationKey;
+    const op = detailedDraft(e.target.value,'student_answer',e.inputType || '',readDraft(field)?.operationId || '');
+    if (writeDraft(field,e.target.value,false,op)) flashStatus("草稿已保存到本机");
   });
 
   $("#save-answer-btn")?.addEventListener("click", () => {
     if (!state.currentRecord || !currentPage()) return;
     const text = answerInput.value;
-    detailedCapture('answer.save',{text},{status:'succeeded'});
-    const identity = currentQuestionIdentity();
-    if (saveLocalAnswer(identity.sourceRecordId, identity.sourceQIndex, text)) flashStatus("草稿已保存到本机");
+    const field = 'answer:'+state.conversationKey;
+    const op = detailedCapture('answer.save',{text},{status:'succeeded',revisesOperationId:readDraft(field)?.operationId || ''});
+    if (writeDraft(field,text,false,op?.operation.operationId)) flashStatus("草稿已保存到本机");
   });
 
   $("#copy-answer-btn")?.addEventListener("click", () => {
@@ -2103,8 +2109,9 @@ function initWorkpadBindings() {
 
   $("#chat-input")?.addEventListener("input", e => {
     if (!state.currentRecord || !currentPage()) return;
-    writeDraft('ask:'+state.conversationKey, e.target.value);
-    detailedDraft(e.target.value,"student_chat_draft",e.inputType || "");
+    const field = 'ask:'+state.conversationKey;
+    const op = detailedDraft(e.target.value,'student_chat_draft',e.inputType || '',readDraft(field)?.operationId || '');
+    writeDraft(field, e.target.value, false, op);
   });
   $("#chat-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
