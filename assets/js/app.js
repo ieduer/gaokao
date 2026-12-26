@@ -191,9 +191,41 @@ async function readyCaptureScope(timeoutMs=4000) {
 }
 function initDetailedCapture() {
  const service=window.BdfzLearningRecords;if(!service)return;
- service.onState(s=>{const node=document.getElementById('learning-record-status');if(node)node.textContent=s.status==='unattributed'?'记录已保存在本机；身份未确认时的内容不会自动归属':s.status==='saved'?'学习记录已同步':['needs_attention','storage_error'].includes(s.status)?'学习记录待处理，请保留此页并重试':'学习记录已在本机保存';});
+ const notice = document.getElementById('learning-record-notice');
+ const message = document.getElementById('learning-record-status');
+ const retry = document.getElementById('learning-record-retry');
+ function show({status, code}) {
+   if (!notice || !message || !retry) return;
+   const guest = code === 'LEARNING_LOGIN_REQUIRED';
+   if (guest || status === 'saved') {
+     notice.hidden = retry.hidden = true;
+     message.textContent = '';
+     return;
+   }
+   if (!['pending', 'needs_attention', 'storage_error', 'unattributed'].includes(status)) return;
+   if (code === 'LEARNING_RECORDER_NOT_READY') return;
+   notice.hidden = false;
+   retry.hidden = status === 'unattributed';
+   message.textContent = ({
+     pending: '学习记录待同步，请保持联网。',
+     needs_attention: '学习记录同步失败，请保留此页并重试。',
+     storage_error: '本机存储异常，请先复制答案，再检查存储空间。',
+     unattributed: '本机记录未确认身份，不会自动归入账号。',
+   })[status];
+ }
+ service.onState(show);
  void readyCaptureScope(15000).catch(()=>{});
- document.getElementById('learning-record-retry')?.addEventListener('click',()=>service.retry().catch(()=>{}));
+ retry?.addEventListener('click', async () => {
+   if (retry.disabled || retry.hidden) return;
+   retry.disabled = true;
+   try {
+     await service.retry();
+   } catch (error) {
+     show({status:'needs_attention', code:error?.code});
+   } finally {
+     retry.disabled = false;
+   }
+ });
 }
 function debounce(fn, ms = 600) {
   let t;

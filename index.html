@@ -15,8 +15,9 @@
   <link rel="icon" href="https://img.bdfz.net/20250503004.webp" type="image/webp" />
   <link rel="apple-touch-icon" href="https://img.bdfz.net/20250503004.webp" />
   <link rel="preconnect" href="https://mx.bdfz.net" crossorigin>
-  <link rel="stylesheet" href="https://mx.bdfz.net/fonts/huwen/v1/HuWenMingChao.4eeeeaf657.css" crossorigin>
-  <link rel="stylesheet" href="assets/css/style.css?v=20261226-history" />
+  <link rel="stylesheet" media="print" onload="this.onload=null;this.media='all'" href="https://mx.bdfz.net/fonts/huwen/v1/HuWenMingChao.4eeeeaf657.css" crossorigin>
+  <link rel="modulepreload" href="assets/js/practice-history.js?v=20261226-chat" />
+  <link rel="stylesheet" href="assets/css/style.css?v=20261226-notice" />
 
   <script type="text/javascript">
     (function (c, l, a, r, i, t, y) {
@@ -68,6 +69,10 @@
     </footer>
   </aside>
 
+  <div id="learning-record-notice" hidden>
+    <span id="learning-record-status" role="status" aria-live="polite"></span>
+    <button type="button" class="secondary-btn" id="learning-record-retry" aria-label="重试保存学习记录" hidden>重试</button>
+  </div>
   <p id="practice-notice" role="status" hidden></p>
   <main id="main" class="layout" inert>
     <section id="reader" class="reader-pane" aria-label="题目与材料">
@@ -210,9 +215,8 @@
   </footer>
 
   <script defer src="https://my.bdfz.net/site-auth.js" data-site-key="gk"></script>
-  <div role="status" id="learning-record-status"></div><button type="button" id="learning-record-retry">重试保存学习记录</button>
   <script defer src="assets/js/learning-records.js?v=20260925-capture-recovery" data-site-key="gk"></script>
-  <script type="module" src="assets/js/app.js?v=20261226-chat" defer></script>
+  <script type="module" src="assets/js/app.js?v=20261226-notice" defer></script>
   <script type="module" src="assets/js/print-papers.js?v=20261125-print"></script>
 </body>
 

@@ -56,3 +56,25 @@ test('page load keeps retrying the recorder instead of a single prepare',()=>{
   const init=app.slice(app.indexOf('function initDetailedCapture('),app.indexOf('function debounce('));
   assert.match(init,/readyCaptureScope\(15000\)/);assert.doesNotMatch(init,/service\.prepare\(\)/);
 });
+
+test('record recovery is inline, quiet on success and single-flight on retry',async()=>{
+  const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
+  assert.match(html,/id="learning-record-notice" hidden[^]*id="learning-record-retry"[^>]+hidden[^]*<main/);
+  assert.doesNotMatch(html.slice(html.lastIndexOf('</footer>')),/learning-record-(status|retry)/);
+  const init=app.slice(app.indexOf('function initDetailedCapture('),app.indexOf('function debounce('));
+  const notice={hidden:true},message={},retry={hidden:true,addEventListener:(_,fn)=>retry.run=fn};
+  let emit,calls=0;
+  const service={onState:fn=>emit=fn,retry:async()=>{calls++;throw new Error('offline')}};
+  vm.runInNewContext(init+';initDetailedCapture()',{
+    document:{getElementById:id=>id.endsWith('notice')?notice:id.endsWith('retry')?retry:message},
+    window:{BdfzLearningRecords:service},readyCaptureScope:async()=>null
+  });
+  for(const status of ['saved','saved_locally']){emit({status});assert(notice.hidden&&retry.hidden)}
+  emit({status:'needs_attention',code:'LEARNING_LOGIN_REQUIRED'});assert(notice.hidden);
+  emit({status:'unattributed'});assert(!notice.hidden&&retry.hidden);
+  for(const status of ['pending','needs_attention','storage_error']){
+    emit({status});assert(!notice.hidden&&!retry.hidden&&message.textContent);
+  }
+  await Promise.all([retry.run(),retry.run()]);assert.equal(calls,1);assert(!retry.disabled&&!retry.hidden);
+  emit({status:'saved'});assert(notice.hidden&&retry.hidden&&!message.textContent);
+});

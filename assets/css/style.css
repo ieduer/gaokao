@@ -134,6 +134,23 @@ input {
   text-transform: uppercase;
 }
 
+#learning-record-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: .8rem;
+  padding: .5rem 1rem;
+  color: var(--text);
+  background: var(--bg);
+  border-bottom: 1px solid currentColor;
+  font-size: .9rem;
+}
+
+#learning-record-retry {
+  flex: none;
+  min-height: 40px;
+}
+
 .site-header {
   position: sticky;
   z-index: 40;
