@@ -21,7 +21,9 @@ const filesA=buildContentCatalog(projected),catalogA=JSON.parse(filesA.get(CATAL
 const sha=text=>createHash('sha256').update(text).digest('hex');
 const appSource=readFileSync(new URL('../assets/js/app.js',import.meta.url),'utf8');
 const IMPORTS=["import { mountQuestionParts, questionParts } from './question-parts.js?v=20261028-question-blanks';","import { renderQuestionBlanks } from './question-blanks.js';","import { answerVersionSpecs, versionsForQuestion, reviewForQuestion } from './answer-versions.js';"];
-const app=IMPORTS.reduce((source,line)=>source.replace(line,''),appSource);
+const historySource=readFileSync(new URL('../assets/js/practice-history.js',import.meta.url),'utf8');
+const app=IMPORTS.reduce((source,line)=>source.replace(line,''),appSource)
+  .replace("import('./practice-history.js?v=20261226')",'window.historyModule');
 const HTML='<!doctype html><html lang="zh-CN"><title>AI 高考</title></html>';
 
 // A deployment's static files; a path it does not have answers with the site HTML, as Pages does.
@@ -31,10 +33,11 @@ function page({files=filesA,legacy={},items=[]}={}){
   const storage=new Map([['gaokao_read_progress',JSON.stringify(legacy)]]);
   const context=vm.createContext({console,setTimeout,clearTimeout,crypto:webcrypto,TextEncoder,TextDecoder,
     renderQuestionBlanks,answerVersionSpecs,versionsForQuestion,reviewForQuestion,mountQuestionParts,questionParts,
-    window:{BdfzIdentity:{api:async()=>({items})}},
-    document:{readyState:'loading',addEventListener(){},querySelectorAll:()=>[],querySelector:()=>null},
+    window:{addEventListener(){}, BdfzIdentity:{getSession:async()=>({authenticated:true,user:{slug:'fixture'}}),api:async()=>({items,records:[],nextCursor:null})}},
+    document:{readyState:'loading',getElementById:()=>({}),addEventListener(){},querySelectorAll:()=>[],querySelector:()=>null},
     localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
     fetch:async(url,options={})=>{fetches.push({url,cache:options.cache});const gate=server.gate?.(url);if(gate)await gate;return respond(server.files.get(url)??HTML);}});
+  vm.runInContext(`window.localStorage=localStorage;window.historyModule=(()=>{${historySource.replaceAll('export ','')};return {openWorkspace};})();`,context);
   vm.runInContext(app,context);
   context.flashes=flashes;
   vm.runInContext('renderRecord=()=>{};refreshCatalogStatus=()=>{};flashStatus=m=>flashes.push(m);state.identityAuthenticated=true;',context);
@@ -106,7 +109,8 @@ test('catalog and full-corpus loading give the same version, year list, default 
   assert.ok(Object.keys(JSON.parse(fullPage.run('JSON.stringify(state.readProgress)'))).length>40);
   for(const p of [catalogPage,fullPage]){
     p.run('for(const f of ["initDetailedCapture","initThemePicker","initCustomDialog","initPassageDelegate","initWorkpadBindings","initQuestionNavigation","initCatalog"])globalThis[f]=()=>{};state.readProgress={};');
-    await p.run('init()');
+    await p.run('window.BdfzLearningRecords={scope:"fixture",id:()=>crypto.randomUUID()};init()');
+    assert.equal(p.run('workspace.signed'),true);
   }
   assert.equal(catalogPage.run('state.currentRecord.id'),fullPage.run('state.currentRecord.id'));
   const id=reviewedId(2025);

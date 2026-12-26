@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {attemptsFor,draftStore} from '../assets/js/practice-history.js';
+
+const op=(operationId,action,content,parentOperationId)=>({operationId,sessionKey:'s',scope:'a',siteKey:'gk',resourceKey:'question:r:1',action,content,parentOperationId,status:'succeeded'});
+test('identical originals keep distinct assessments and explicit links despite ordering',()=>{
+  const ops=['1','2','3'].map(id=>op(id,'answer.submit',{text:'同文'}));
+  for(const id of ['2','1']) ops.push(op('q'+id,'ai.request',{taskType:'feedback'},id),op('r'+id,'assistant.reply',{text:'批'+id},'q'+id));
+  ops.push({...ops[0],scope:'b',operationId:'4'},{...ops[0],resourceKey:'question:r:2',operationId:'5'});
+  const archive={recordKind:'conversation',siteKey:'gk',sessionKey:'gk-r-q1',payload:{messages:[
+    {role:'user',content:'(请批改我的答案)\n同文',id:'2'}, {role:'assistant',content:'简略版'},
+    {role:'user',content:'(请批改我的答案)\n同文',id:'old'},{role:'assistant',content:'原批'},
+    {role:'user',content:'讨论'},{role:'assistant',content:'答疑'}
+  ]}};
+  const rows=attemptsFor('r#1','a',ops,[archive],archive.payload.messages);
+  assert.deepEqual(rows.map(r=>r.reply),['批1','批2',undefined,'原批']);
+  assert.deepEqual(rows.map(r=>r.id),['1','2','3','old']);
+});
+
+function fixture(){
+  let n=0;
+  const map=new Map(), store={get length(){return map.size},key:i=>[...map.keys()][i],getItem:k=>map.get(k),setItem:(k,v)=>map.set(k,v)};
+  return (account='a')=>draftStore(store,account+':',()=>String(++n));
+}
+test('two simultaneous tabs preserve the sibling draft and never expose it to another owner',()=>{
+  const tab=fixture(), a=tab(), b=tab();
+  a.write('x','初稿'); b.open('x'); b.write('x','另一稿');
+  a.write('x','原稿修改'); a.write('x','原稿修改',true);
+  assert.equal(tab().open('x').text,'另一稿');
+  assert.equal(tab('b').open('x'),undefined);
+});
+test('reopening and submitting successive revisions cannot resurrect consumed drafts',()=>{
+  const tab=fixture();
+  for (const value of ['甲','乙','丙']) {
+    const page=tab();
+    page.open('x'); page.write('x',value);
+    const next=tab();
+    assert.equal(next.open('x').text,value);
+    next.write('x',value,true);
+    assert.deepEqual(tab().heads('x').map(r=>[r.text,r.sent]),[[value,true]]);
+  }
+});
+
+test('a legacy request must quote the submitted turn, never a regeneration or a different session',()=>{
+  const prompt='学生：(请批改我的答案)\n旧答\n\n【任务】请对学生当前的答案做批改';
+  const first={...op('1','answer.submit',{text:'旧答'}),occurredAt:'2026-01-02T03:04:05Z'};
+  const request={...op('2','ai.request',{taskType:'feedback',prompt}),occurredAt:'2026-01-02T03:04:06Z'};
+  const reply=op('3','assistant.reply',{text:'旧评'},'2');
+  const grade=r=>attemptsFor('r#1','a',[reply,r,first],[],[])[0].reply;
+  assert.equal(grade(request),'旧评');
+  assert.equal(grade({...request,sessionKey:'other'}),undefined);
+  assert.equal(grade({...request,content:{...request.content,prompt:prompt.replace('旧答','他答')}}),undefined);
+  assert.equal(grade({...request,content:{...request.content,prompt:prompt.replace('请对学生当前的答案做批改','请重新给出本题')}}),undefined);
+});

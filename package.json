@@ -11,7 +11,7 @@
     "test:answer-authority": "node --test scripts/test-answer-authority.mjs",
     "build:beijing-2026": "node scripts/import-beijing-2026-from-gks.mjs",
     "check:beijing-2026": "node scripts/validate-beijing-2026.mjs",
-    "test:progress": "node --test scripts/test-progress-restore.mjs",
+    "test:progress": "node --test scripts/test-progress-restore.mjs scripts/test-practice-history.mjs",
     "check:data": "node scripts/validate-data.mjs",
     "build": "npm run test:ai-route && npm run test:print && npm run test:canonical-source && npm run test:question-parts && npm run test:question-blanks && npm run test:canonical-source && npm run test:learning-records && npm run test:progress && npm run test:answer-reviews && npm run test:answer-authority && npm run test:answer-release-scope && npm run test:source-qualification && npm run test:content-catalog && npm run check:data && npm run check:beijing-2026 && node scripts/build-pages.mjs",
     "test:source-qualification": "node --test scripts/test-source-qualification.mjs",

@@ -27,7 +27,7 @@ if (await readFile(QUESTION_BLANKS_PATH,'utf8') !== blankModule) throw Error('Re
 
 // Pages must never publish the repository root or source/data backups.
 const output = resolve(process.argv[2] || '.pages-output');
-const files = ['_headers', 'index.html', 'assets/js/app.js', 'assets/js/answer-versions.js', 'assets/js/learning-records.js', 'assets/js/question-parts.js', 'assets/js/canonical-question-source.js', QUESTION_BLANKS_PATH, 'assets/css/style.css',
+const files = ['_headers', 'index.html', 'assets/js/app.js', 'assets/js/practice-history.js', 'assets/js/answer-versions.js', 'assets/js/learning-records.js', 'assets/js/question-parts.js', 'assets/js/canonical-question-source.js', QUESTION_BLANKS_PATH, 'assets/css/style.css',
   'assets/fonts/HuWenMingChaoTi.woff', 'assets/fonts/HuWenMingChaoTi.woff2',
   'assets/img/bg.webp', 'assets/img/gaokao.jpeg', ...content.keys(), ...archived.keys()];
 files.push(...sourceAssets(projected, process.cwd()));

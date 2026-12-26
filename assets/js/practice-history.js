@@ -1,0 +1,256 @@
+// Read-only projection. A submission id, never the answer text, identifies an attempt.
+const marker = '(请批改我的答案)\n';
+export function attemptsFor(key, scope, operations, archives, local) {
+  const [record, index] = key.split('#');
+  const result = new Map(), requests = new Map(), replies = [], other = new Set();
+  // Older requests lacked a parent. Only use a preceding same-session submission
+  // when both the exact quoted turn and the original grading instruction survive.
+  const previous = new Map();
+  const ordered = [...operations].sort((a,b)=>(Date.parse(a.occurredAt)||0)-(Date.parse(b.occurredAt)||0));
+  for (const op of ordered) {
+    if (!scope || op.scope !== scope || op.siteKey !== 'gk' ||
+        op.resourceKey !== `question:${record}:${index}` || !op.operationId) continue;
+    if (op.action === 'question.submit') other.add(op.operationId);
+    if (op.action === 'answer.submit' && typeof op.content?.text === 'string') {
+      result.set(op.operationId, { id:op.operationId, at:op.occurredAt, text:op.content.text, session:op.sessionKey });
+    }
+    if (op.action === 'ai.request' && op.content?.taskType === 'feedback') {
+      const original = previous.get(op.sessionKey);
+      const prompt = op.content.prompt;
+      const match = !op.parentOperationId && op.sessionKey && original?.action==='answer.submit' &&
+        original.resourceVersion===op.resourceVersion && Date.parse(original.occurredAt)<Date.parse(op.occurredAt) &&
+        typeof prompt==='string' && prompt.includes('学生：'+marker+original.content?.text+'\n\n') &&
+        prompt.includes('【任务】请对学生当前的答案做批改') && !prompt.includes('【任务】请重新给出本题');
+      requests.set(op.operationId,match ? {...op,parentOperationId:original.operationId} : op);
+    }
+    if (['ai.request','answer.submit','question.submit'].includes(op.action)) previous.set(op.sessionKey,op);
+    if (op.action === 'assistant.reply' && op.status === 'succeeded' && op.content?.text) replies.push(op);
+  }
+  for (const reply of replies) {
+    const request = requests.get(reply.parentOperationId);
+    const row = request && result.get(request.parentOperationId);
+    if (row && row.session === request.sessionKey && row.session === reply.sessionKey) row.reply = reply.content.text;
+  }
+  const add = (messages, source) => {
+    if (!Array.isArray(messages)) return;
+    messages.forEach((m, i) => {
+      if (m?.role !== 'user' || typeof m.content !== 'string' || !m.content.startsWith(marker) || m.kind === 'chat') return;
+      const id = m.id || source + '-' + i;
+      if (other.has(id)) return;
+      const row = result.get(id) || {id, text:m.content.slice(marker.length), at:m.createdAt};
+      const next = messages[i+1];
+      if (!row.reply && next?.role === 'assistant' && (!next.replyTo || next.replyTo === id)) row.reply = next.content;
+      result.set(id, row);
+    });
+  };
+  for (const item of archives) {
+    if (item.siteKey === 'gk' && item.recordKind === 'conversation' &&
+        (item.sessionKey || item.recordKey) === `gk-${record}-q${index}`) add(item.payload?.messages, 'archive-' + item.id);
+  }
+  add(local, 'local');
+  return [...result.values()].sort((a,b) => (Date.parse(a.at)||0) - (Date.parse(b.at)||0));
+}
+
+// Each editor writes its own slot, superseding only the exact revision it opened.
+// A sibling edit stays available even after another tab submits the same text.
+export function draftStore(storage, prefix, uuid) {
+  const opened = new Map();
+  function heads(key) {
+    const name = prefix + 'draft:' + key + ':', rows = [], replaced = new Set();
+    for (let i=0;i<storage.length;i++) {
+      const k = storage.key(i);
+      if (!k?.startsWith(name)) continue;
+      const row = JSON.parse(storage.getItem(k));
+      if (!row?.id || typeof row.text !== 'string') continue;
+      rows.push(row);
+      if (row.parent) replaced.add(row.parent);
+    }
+    return rows.filter(r=>!replaced.has(r.id)).sort((a,b)=>b.time-a.time);
+  }
+  function open(key) {
+    const rows = heads(key);
+    const row = rows.find(r=>!r.sent && r.text) || rows[0];
+    opened.set(key, {slot:uuid(), parent:row?.id, row});
+    return row;
+  }
+  function write(key, text, sent = false) {
+    if (!opened.has(key)) open(key);
+    const edit = opened.get(key);
+    // Once committed, leave the link to its parent intact on further edits.
+    if (edit.row?.sent) {
+      edit.slot = uuid();
+      edit.parent = edit.row.id;
+    }
+    const row = {id:uuid(), text, sent, time:Date.now(), parent:edit.parent};
+    storage.setItem(prefix+'draft:'+key+':'+edit.slot, JSON.stringify(row));
+    edit.row = row;
+    return row.id;
+  }
+  return {open, heads, write, current:key=>opened.get(key)?.row};
+}
+
+export async function openWorkspace({ready, invalidate, refresh}) {
+  const identity = window.BdfzIdentity, recorder = window.BdfzLearningRecords;
+  const markerKey = 'gk:active-workspace';
+  let closed = false, generation = 0, checking = false, owner, scope, markerValue;
+  let storage;
+  try { storage = window.localStorage; } catch {}
+  const notice = document.getElementById('practice-notice');
+  const cover = value => {
+    for (const node of document.querySelectorAll('#main,#catalog,#custom-dialog,.site-header')) {
+      node.inert = value;
+      node.style.visibility = value ? 'hidden' : '';
+    }
+  };
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    cover(true);
+    recorder?.invalidate();
+    invalidate();
+    notice.hidden = false;
+    notice.textContent = '登录状态有变，当前内容已隐藏。';
+    const link = document.createElement('a');
+    link.href = location.href;
+    link.textContent = '重新打开练习';
+    notice.append(link);
+  };
+  cover(true);
+  window.addEventListener('bdfz:session-invalidated', () => {
+    try { storage?.setItem(markerKey, crypto.randomUUID()); } catch {}
+    stop();
+  });
+  window.addEventListener('storage', e => {
+    if (e.key === null || (e.key === markerKey && e.newValue !== markerValue)) stop();
+  });
+  const session = async () => {
+    const s = await identity?.getSession?.().catch(()=>null);
+    return s?.authenticated ? s.user?.slug || null : s?.authenticated === false ? '' : null;
+  };
+  owner = await session();
+  scope = owner ? await ready() : null;
+  const signed = !!(owner && scope);
+  // No fallback to unscoped device keys or another account on an offline/guest page.
+  let guest = crypto.randomUUID();
+  try {
+    if (signed) sessionStorage.removeItem('gk:guest');
+    else if (owner==='') {
+      guest = sessionStorage.getItem('gk:guest') || guest;
+      sessionStorage.setItem('gk:guest',guest);
+    }
+  } catch {}
+  const prefix = 'gk:v2:' + (signed ? scope : guest) + ':';
+  markerValue = signed ? scope : 'guest';
+  const same = () => {
+    if (closed) return false;
+    try { if (storage && storage.getItem(markerKey)!==markerValue) stop(); } catch {}
+    if (recorder?.scope && recorder.scope!==scope) stop();
+    return !closed;
+  };
+  const confirm = async () => {
+    if (!same()) return false;
+    const next = await session();
+    if (next!==owner || (signed && (await ready())!==scope)) stop();
+    return same();
+  };
+  if (closed || (await session())!==owner || (signed && recorder?.scope!==scope)) { stop(); return null; }
+  try { storage?.setItem(markerKey, markerValue); } catch {}
+  const suspend = () => { generation++; checking = true; cover(true); };
+  const resume = async () => {
+    suspend();
+    const n = generation;
+    if (await confirm() && n===generation && !document.hidden) { checking=false; cover(false); }
+  };
+  window.addEventListener('pagehide', suspend);
+  window.addEventListener('pageshow', e=>{ if(e.persisted) void resume(); });
+  window.addEventListener('focus', resume);
+  document.addEventListener('visibilitychange', ()=>document.hidden ? suspend() : void resume());
+  if (document.hidden) suspend(); else cover(false);
+  notice.hidden = signed;
+  if (!signed) notice.textContent = '身份未确认。仅在本页暂存，登录后请重新打开练习。';
+  const history = {operations:[], archives:[], progress:new Map(), after:0, partial:false, loading:false};
+  const read = async path => {
+    if (!signed || !same()) return null;
+    try {
+      const response = await identity.api(path);
+      if (await confirm()) return response;
+    } catch (err) {
+      if ([401,403].includes(err.status)) stop();
+      history.partial = true;
+    }
+    return null;
+  };
+  async function load() {
+    if (!signed || history.loading || !same()) return;
+    history.loading = true;
+    if (history.after===0) {
+      const res = await read('/api/data-records?site=gk&kind=conversation&limit=200');
+      history.archives = Array.isArray(res?.records) ? res.records : [];
+      if (!res?.records || history.archives.length===200) history.partial = true;
+    }
+    for (let page=0; page<4 && history.after!==null; page++) {
+      const res = await read('/api/learning-operations?siteKey=gk&limit=100&after='+history.after);
+      if (!Array.isArray(res?.items)) { history.partial=true; break; }
+      for (const item of res.items) {
+        const op = item?.operation;
+        if (item.siteKey==='gk' && op?.scope===scope && ['answer.submit','question.submit','ai.request','assistant.reply','answer.save','draft.edit'].includes(op.action)) history.operations.push(op);
+      }
+      if (res.nextCursor!==null && !(Number.isSafeInteger(res.nextCursor) && res.nextCursor>history.after)) { history.partial=true; break; }
+      history.after = res.nextCursor;
+    }
+    history.loading=false;
+    if (same()) refresh();
+  }
+  const drafts = draftStore(storage, prefix, ()=>crypto.randomUUID());
+  function show(key, local, completed) {
+    const box = document.getElementById('attempt-history');
+    if (!same() || !box) return;
+    const attempts = attemptsFor(key,scope,history.operations,history.archives,local);
+    const progress = history.progress.get(key);
+    const add = (tag,text) => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      box.append(el);
+      return el;
+    };
+    box.replaceChildren();
+    add('summary', '历次作答（'+attempts.length+'）'+(completed?' · 本卷已完成':'')+(progress?.done?' · 本题已完成':''));
+    for (const [i,row] of attempts.entries()) {
+      const at = Date.parse(row.at);
+      add('h4', '第 '+(i+1)+' 次'+(Number.isFinite(at)?' · '+new Date(at).toLocaleString('zh-CN'):''));
+      add('p','原答\n'+row.text);
+      add('p', row.reply ? '批阅完成\n'+row.reply : '暂无可核对的批阅结果');
+    }
+    const resourceKey='question:'+key.replace('#',':');
+    const recent = new Map();
+    for (const op of [...history.operations].sort((a,b)=>(Date.parse(a.occurredAt)||0)-(Date.parse(b.occurredAt)||0))) {
+      if (op.resourceKey!==resourceKey) continue;
+      const type = op.context?.contentOrigin;
+      if (op.action==='draft.edit' && ['student_answer','student_chat_draft'].includes(type)) recent.set(type,op.content?.text);
+      if (op.action==='answer.save') recent.set('student_answer',op.content?.text);
+      if (op.action==='answer.submit') recent.delete('student_answer');
+      if (op.action==='question.submit') recent.delete('student_chat_draft');
+    }
+    if (history.after===null) {
+      for (const [type,text] of recent) if (text) add('p', (type==='student_answer'?'账号作答草稿':'账号提问草稿')+'\n'+text);
+    }
+    if (progress?.text) add('p','账号最近保存的答案\n'+progress.text);
+    for (const [type,label] of [['answer','作答'],['ask','提问']]) {
+      try {
+        const field = type+':'+key;
+        for (const r of drafts.heads(field)) {
+          if (!r.sent && r.text && r.id!==drafts.current(field)?.id) add('p','其他分页的'+label+'草稿\n'+r.text);
+        }
+      } catch { history.partial=true; }
+    }
+    if (history.partial) add('p','部分记录暂未载入，请保留本机草稿。');
+    if (signed && history.after!==null) {
+      const more = add('button', history.loading?'正在读取…':'继续读取记录');
+      more.type='button';
+      more.disabled=history.loading;
+      more.onclick=load;
+    }
+    box.hidden = false;
+  }
+  return {signed,scope,prefix,same,confirm,read,load,show,history,drafts,active:()=>same()&&!checking};
+}

@@ -1306,3 +1306,11 @@ body.catalog-open .catalog-backdrop {
   -webkit-text-emphasis-position: under left;
   text-emphasis-position: under left;
 }
+
+#attempt-history p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+#attempt-history h4 { margin-block-end: .25rem; }
+#practice-notice { padding: 1rem; text-align: center; }

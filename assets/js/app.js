@@ -69,20 +69,38 @@ function getIdentity() { return window.BdfzIdentity || null; }
 
 function getAuthedIdentity() {
   const id = getIdentity();
-  return state.identityAuthenticated && id && typeof id === "object" ? id : null;
+  return currentPage() && state.identityAuthenticated && id && typeof id === "object" ? id : null;
 }
 
-async function refreshIdentityAuthentication() {
-  const id = getIdentity();
-  if (!id?.getSession) {
-    state.identityAuthenticated = false;
-    return false;
+let workspace, restoring = false;
+const currentPage = () => !workspace || workspace.same();
+const storageName = name => (workspace?.prefix || '') + name;
+async function confirmed() {
+  return !workspace || await workspace.confirm();
+}
+function clearPractice() {
+  state.identityAuthenticated = false;
+  state.conversations = {};
+  state.readProgress = {};
+  state.currentRecord = null;
+  state.conversationKey = '';
+  state.byId.clear();
+  state.discussionLoadSeq++;
+  lastDetailedDrafts.clear();
+  if (workspace) {
+    workspace.history.operations.length = workspace.history.archives.length = 0;
+    workspace.history.progress.clear();
   }
-  const session = await id.getSession().catch(() => null);
-  state.identityAuthenticated = Boolean(session?.authenticated);
-  return state.identityAuthenticated;
+  $("#custom-dialog")?.close();
+  for (const el of $$('main textarea, main input, #custom-dialog textarea, #custom-dialog input')) el.value = '';
+  for (const el of $$('#chat-messages,#attempt-history,#questions,#active-question,#catalog-tree,#ai-answer-body,#passage')) el.replaceChildren();
 }
-
+function showHistory() {
+  if (!workspace || !state.currentRecord || !state.conversationKey) return;
+  const key = state.conversationKey;
+  const source = currentQuestionIdentity().sourceRecordId;
+  workspace.show(key, state.conversations[key] || [], state.readProgress[state.currentRecord.id] === 'done' || state.readProgress[source]==='done');
+}
 
 // Full learning capture is independent of the legacy mutable display archive.
 let detailedSession = '';
@@ -98,7 +116,7 @@ function detailedContext(captureScope=window.BdfzLearningRecords?.scope || null)
 }
 function detailedCapture(action,content,options={},context=detailedContext()) {
   const service=window.BdfzLearningRecords;
-  if(!service)return null;
+  if(!service || (workspace && (!workspace.same() || context.captureScope!==workspace.scope)))return null;
   const operation=service.build(action,content,context,options),saved=service.record(operation);
   saved.catch(()=>{});return {operation,saved};
 }
@@ -112,7 +130,7 @@ function detailedDraft(text,kind,inputType='') {
  const initial=detailedContext();
  if(initial.captureScope){run(initial);return;}
  // Serialized so revision links keep their order while an early draft waits for the recorder scope.
- detailedDraftChain=detailedDraftChain.then(()=>readyCaptureScope(1500)).then(scope=>run(detailedContext(scope)),()=>run(detailedContext(null)));
+ detailedDraftChain=detailedDraftChain.then(()=>readyCaptureScope(1500)).then(scope=>run({...initial,captureScope:scope}),()=>run(initial));
 }
 // The question, version, time and operation are fixed when the question is shown; only the owner may resolve later.
 // At page load and right after a window focus the recorder is still being prepared, so wait for it (bounded) instead
@@ -171,10 +189,6 @@ function escapeHtml(s) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
-}
-
-function answerStorageKey(recordId, qIndex) {
-  return `gk:answer:${recordId}#${qIndex}`;
 }
 
 function chatStorageKey(recordId, qIndex) {
@@ -444,36 +458,54 @@ function yearSummary(year) {
 
 function loadLocalProgress() {
   try {
-    state.readProgress = JSON.parse(localStorage.getItem("gk_progress") || "{}") || {};
+    state.readProgress = JSON.parse(localStorage.getItem(storageName("gk_progress")) || "{}") || {};
   } catch (_) { state.readProgress = {}; }
 }
 
 function saveLocalProgress() {
-  try { localStorage.setItem("gk_progress", JSON.stringify(state.readProgress)); } catch (_) {}
+  try { localStorage.setItem(storageName("gk_progress"), JSON.stringify(state.readProgress)); } catch (_) {}
 }
 
-function loadLocalAnswer(recordId, qIndex) {
-  try { return localStorage.getItem(answerStorageKey(recordId, qIndex)) || ""; } catch (_) { return ""; }
+function readDraft(field, open=false) {
+  try { return open ? workspace?.drafts.open(field) : workspace?.drafts.current(field); }
+  catch { return null; }
+}
+
+function writeDraft(field, text, sent=false) {
+  if (!workspace?.same()) return false;
+  try { workspace.drafts.write(field, text, sent); return true; }
+  catch { flashStatus("本机保存失败，请先复制草稿"); return false; }
+}
+
+function loadLocalAnswer(recordId, qIndex, open=false) {
+  return readDraft('answer:'+recordId+'#'+qIndex, open)?.text || '';
 }
 
 function saveLocalAnswer(recordId, qIndex, text) {
-  try {
-    if (text) localStorage.setItem(answerStorageKey(recordId, qIndex), text);
-    else localStorage.removeItem(answerStorageKey(recordId, qIndex));
-  } catch (_) {}
+  return writeDraft('answer:'+recordId+'#'+qIndex, text);
 }
 
 function loadLocalChat(recordId, qIndex) {
   try {
-    const raw = localStorage.getItem(chatStorageKey(recordId, qIndex));
-    return raw ? JSON.parse(raw) : [];
-  } catch (_) { return []; }
+    if (!workspace?.same()) return [];
+    const name = chatStorageKey(recordId, qIndex);
+    const rows = JSON.parse(localStorage.getItem(storageName(name)) || '[]');
+    if (rows.length) return rows;
+    // Legacy text alone proves nothing. Only an explicit capture scope can establish ownership.
+    if (workspace.signed) return JSON.parse(localStorage.getItem(name)||'[]').filter(m=>m.captureScope===workspace.scope);
+  } catch {}
+  return [];
 }
 
 function saveLocalChat(recordId, qIndex, messages) {
+  if (!workspace?.same()) return;
   try {
-    localStorage.setItem(chatStorageKey(recordId, qIndex), JSON.stringify(messages.slice(-40)));
-  } catch (_) {}
+    const name=storageName(chatStorageKey(recordId, qIndex));
+    const rows=new Map(JSON.parse(localStorage.getItem(name)||'[]').map(m=>[m.id,m]));
+    for (const message of messages) rows.set(message.id,message);
+    localStorage.setItem(name, JSON.stringify([...rows.values()]));
+  } catch { flashStatus("对话未能保存到本机"); }
+  showHistory();
 }
 
 /* =========================================================
@@ -1069,7 +1101,7 @@ function renderWorkpad() {
   renderAnswerVersions(aiBody, rec, qIndex);
 
   // 用户答案：从存储里恢复
-  const storedAnswer = loadLocalAnswer(identity.sourceRecordId, identity.sourceQIndex);
+  const storedAnswer = loadLocalAnswer(identity.sourceRecordId, identity.sourceQIndex, true);
   $("#user-answer")._unmountQuestionParts?.();
   $("#user-answer").value = storedAnswer;
   mountQuestionParts($("#user-answer"), q, (_text, start, end) => renderQuestionBody(rec, q, { start, end }));
@@ -1080,6 +1112,9 @@ function renderWorkpad() {
   const messages = loadLocalChat(identity.sourceRecordId, identity.sourceQIndex);
   state.conversations[state.conversationKey] = messages;
   renderChatMessages(messages);
+  const ask = readDraft('ask:'+state.conversationKey, true);
+  if ($("#chat-input")) $("#chat-input").value = ask?.sent ? '' : ask?.text || '';
+  showHistory();
   renderDiscussionPanel();
 }
 
@@ -1190,7 +1225,7 @@ function renderDiscussionPanel() {
   $("#discussion-status").textContent = "";
   const nameInput = $("#discussion-name");
   if (nameInput && !nameInput.value) {
-    try { nameInput.value = localStorage.getItem(discussionNameStorageKey()) || ""; } catch (_) {}
+    try { nameInput.value = localStorage.getItem(storageName(discussionNameStorageKey())) || ""; } catch (_) {}
   }
 
   if (shell.open) loadQuestionDiscussion(target);
@@ -1273,6 +1308,7 @@ function renderDiscussionItems(items) {
 }
 
 async function submitQuestionDiscussion() {
+  if (!await confirmed()) return;
   const target = discussionTargetForCurrentQuestion();
   if (!target) {
     flashStatus("请先选择一道题");
@@ -1297,8 +1333,8 @@ async function submitQuestionDiscussion() {
   }
 
   try {
-    if (displayName) localStorage.setItem(discussionNameStorageKey(), displayName);
-    else localStorage.removeItem(discussionNameStorageKey());
+    if (displayName) localStorage.setItem(storageName(discussionNameStorageKey()), displayName);
+    else localStorage.removeItem(storageName(discussionNameStorageKey()));
   } catch (_) {}
 
   submitBtn.disabled = true;
@@ -1460,7 +1496,7 @@ async function loadForSelection(year) {
 // qIndex opens that question directly (renderRecord falls back to the first if it does not exist), so a restore records
 // one exposure instead of the first question followed by the restored one.
 async function selectYearExam(year, { qIndex } = {}) {
-  if (!await loadForSelection(year)) return false;
+  if (!await loadForSelection(year) || !currentPage()) return false;
   const exam = buildYearExam(year);
   if (!exam) { flashStatus("找不到该年的试卷"); return false; }
   state.byId.set(exam.id, exam);
@@ -1479,7 +1515,7 @@ async function selectYearExam(year, { qIndex } = {}) {
  * ======================================================= */
 async function selectRecord(recordId, { qIndex } = {}) {
   const entry = state.byId.get(recordId);
-  if (!entry || !await loadForSelection(entry.year)) return false;
+  if (!entry || !await loadForSelection(entry.year) || !currentPage()) return false;
   const rec = state.byId.get(recordId);
   if (!rec || contentStore.lite.has(rec)) return false;
   state.currentRecord = rec;
@@ -1493,11 +1529,12 @@ async function selectRecord(recordId, { qIndex } = {}) {
 }
 
 function markRecordViewed(rec) {
+  if (restoring) return;
   if (state.readProgress[rec.id] !== "done") {
     state.readProgress[rec.id] = "in_progress";
     saveLocalProgress();
   }
-  syncProgressUpstream(rec, "in_progress", 30);
+  if (state.readProgress[rec.id] !== "done") syncProgressUpstream(rec, "in_progress", 30);
 }
 
 function markRecordDone(rec) {
@@ -1506,7 +1543,8 @@ function markRecordDone(rec) {
   syncProgressUpstream(rec, "done", 100);
 }
 
-function syncProgressUpstream(rec, recState, percent) {
+async function syncProgressUpstream(rec, recState, percent) {
+  if (!getAuthedIdentity() || !await confirmed() || (recState!=="done" && state.readProgress[rec.id]==="done")) return;
   getAuthedIdentity()?.syncProgress?.({
     siteKey: SITE_KEY,
     itemKey: `paper-${rec.id}`,
@@ -1519,16 +1557,18 @@ function syncProgressUpstream(rec, recState, percent) {
   })?.catch?.(() => {});
 }
 
-function rememberLastPosition() {
+async function rememberLastPosition() {
   if (!state.currentRecord) return;
   // 本地立刻持久化，刷新可恢复
   try {
-    localStorage.setItem("gk_last_position", JSON.stringify({
+    localStorage.setItem(storageName("gk_last_position"), JSON.stringify({
       recordId: state.currentRecord.id,
       qIndex: state.currentQIndex,
     }));
   } catch (_) {}
-  // 同步到 user-center
+  if (restoring) return;
+  const key = state.conversationKey;
+  if (!getAuthedIdentity() || !await confirmed() || !state.currentRecord || key!==state.conversationKey) return;
   getAuthedIdentity()?.recordEvent?.({
     siteKey: SITE_KEY,
     recordKey: "gk-last-position",
@@ -1546,12 +1586,13 @@ function rememberLastPosition() {
 /* =========================================================
  * AI 调用
  * ======================================================= */
-async function callAI(prompt, taskType = "chat", { requiresImage = false } = {}) {
+async function callAI(prompt, taskType = "chat", { requiresImage = false, parentOperationId = "", guard = async()=>true, context } = {}) {
   if(requiresImage)throw new Error("本题需要识图，即时 AI 暂未支持。请保留作答并参阅已核查解析");
-  const captureContext=detailedContext();
-  const request=detailedCapture('ai.request',{prompt,taskType},{actor:'system',status:'pending',contentOrigin:'request_context'},captureContext);
+  const captureContext=context || detailedContext();
+  const request=detailedCapture('ai.request',{prompt,taskType},{actor:'system',status:'pending',contentOrigin:'request_context',parentOperationId},captureContext);
   if(!request)throw new Error('学习记录服务尚未就绪，请保留页面后重试');
   await request.saved;
+  if (!await guard()) throw Error("登录状态已变更");
   const controller = new AbortController();
   // 70 s: above the site function's 65 s wait for the gateway's 60 s credit lane.
   const timeout = window.setTimeout(() => controller.abort(), 70000);
@@ -1571,6 +1612,7 @@ async function callAI(prompt, taskType = "chat", { requiresImage = false } = {})
       body: JSON.stringify({ prompt }),
     });
     const rawResponse = await res.text();
+    if (!await guard()) throw Error("登录状态已变更");
     let json;
     try { json = JSON.parse(rawResponse); }
     catch {
@@ -1587,6 +1629,7 @@ async function callAI(prompt, taskType = "chat", { requiresImage = false } = {})
     if (typeof json?.answer!=="string" || !json.answer) throw new Error("AI 没有返回内容");
     const reply=detailedCapture('assistant.reply',{text:json.answer},{actor:'assistant',status:'succeeded',parentOperationId:request.operation.operationId,contentOrigin:'ai_reply',assessment:{reportedModel:typeof json.model==='string'?json.model:null,modelProvenance:typeof json.model==='string'?'response_declared':'not_reported'}},captureContext);
     if(reply)await reply.saved.catch(()=>{});
+    if (!await guard()) throw Error("登录状态已变更");
     return json.answer;
   } catch (err) {
     detailedCapture('ai.failure',{errorClass:err?.name || 'Error'},{actor:'system',status:'failed',parentOperationId:request.operation.operationId,contentOrigin:'transport_result'},captureContext);
@@ -1725,10 +1768,18 @@ async function dispatchChat(userTurn) {
   const rec = state.currentRecord;
   const qIndex = state.currentQIndex;
   const captureScope=await readyCaptureScope();
+  if (!await confirmed() || rec!==state.currentRecord || qIndex!==state.currentQIndex || $("#chat-input").value.trim()!==userTurn) {
+    state.isThinking=false;
+    setAIControlsBusy(false);
+    return;
+  }
+  const context = detailedContext(captureScope);
+  const askKey='ask:'+state.conversationKey;
+  const askId=readDraft(askKey)?.id;
   const identity = questionIdentity(rec, qIndex);
   const conversationKey = `${identity.sourceRecordId}#${identity.sourceQIndex}`;
   const messages = state.conversations[conversationKey] || [];
-  const turn=detailedMessage('user',userTurn,captureScope);messages.push(turn);
+  const turn=detailedMessage('user',userTurn,captureScope);turn.kind='chat';messages.push(turn);
   const submissionCapture=detailedCapture('question.submit',{text:userTurn},{operationId:turn.id,occurredAt:turn.createdAt,status:'succeeded'},detailedContext(captureScope));
   state.conversations[conversationKey] = messages;
   renderChatMessages(messages);
@@ -1744,14 +1795,18 @@ async function dispatchChat(userTurn) {
   try {
     if(!submissionCapture)throw new Error('学习记录服务尚未就绪，请保留页面后重试');
     await submissionCapture.saved;
-    const answer = await callAI(prompt, "chat", {requiresImage:questionRequiresImage(rec,qIndex)});
+    if (!await confirmed()) return;
+    if (askId && askId===readDraft(askKey)?.id && writeDraft(askKey,'',true) && state.conversationKey===conversationKey) $("#chat-input").value='';
+    const answer = await callAI(prompt, "chat", {requiresImage:questionRequiresImage(rec,qIndex),parentOperationId:turn.id,guard:confirmed,context});
+    if (!currentPage()) return;
     thinking.remove();
-    messages.push(detailedMessage('assistant',answer,captureScope));
+    messages.push({...detailedMessage('assistant',answer,captureScope),replyTo:turn.id});
     state.conversations[conversationKey] = messages;
     if (state.conversationKey === conversationKey) renderChatMessages(messages);
     saveLocalChat(identity.sourceRecordId, identity.sourceQIndex, messages);
     archiveConversation(identity, messages);
   } catch (err) {
+    if (!currentPage()) return;
     thinking.remove();
     const errMsg = `跟 AI 的连接出了点问题：${err.message || err}。试着再发一遍？`;
     messages.push(detailedMessage('system',errMsg,captureScope));
@@ -1774,14 +1829,20 @@ async function gradeUserAnswer() {
     $("#user-answer").focus();
     return;
   }
-  // Hold the controls while the recorder scope resolves, then continue exactly as before.
+  const rec = state.currentRecord;
+  const qIndex = state.currentQIndex;
+  const field = 'answer:'+state.conversationKey;
+  const revision = readDraft(field)?.id;
   state.isThinking = true;
   setAIControlsBusy(true, "AI 正在批改…");
   const captureScope=await readyCaptureScope();
-  state.isThinking = false;
-  setAIControlsBusy(false, "");
-  const rec = state.currentRecord;
-  const qIndex = state.currentQIndex;
+  if (!await confirmed() || rec!==state.currentRecord || qIndex!==state.currentQIndex ||
+      originalAnswer!==$("#user-answer").value || revision!==readDraft(field)?.id) {
+    state.isThinking=false;
+    setAIControlsBusy(false);
+    return;
+  }
+  const context = detailedContext(captureScope);
   const identity = questionIdentity(rec, qIndex);
   const conversationKey = `${identity.sourceRecordId}#${identity.sourceQIndex}`;
   // 视为一次"由 AI 批改"事件
@@ -1805,17 +1866,22 @@ async function gradeUserAnswer() {
   try {
     if(!submissionCapture)throw new Error('学习记录服务尚未就绪，请保留页面后重试');
     await submissionCapture.saved;
-    const answer = await callAI(prompt, "feedback", {requiresImage:questionRequiresImage(rec,qIndex)});
+    if (!await confirmed()) return;
+    const answer = await callAI(prompt, "feedback", {requiresImage:questionRequiresImage(rec,qIndex),parentOperationId:submission.id,guard:confirmed,context});
+    if (!currentPage()) return;
+    if (revision && revision===readDraft(field)?.id) writeDraft(field, originalAnswer, true);
     thinking.remove();
-    messages.push(detailedMessage('assistant',answer,captureScope));
+    messages.push({...detailedMessage('assistant',answer,captureScope),replyTo:submission.id});
     state.conversations[conversationKey] = messages;
     if (state.conversationKey === conversationKey) renderChatMessages(messages);
     saveLocalChat(identity.sourceRecordId, identity.sourceQIndex, messages);
     markRecordDone(rec);
+    showHistory();
     refreshCatalogStatus();
     syncAnswerUpstream(rec, qIndex, text);
     archiveConversation(identity, messages);
   } catch (err) {
+    if (!currentPage()) return;
     thinking.remove();
     messages.push(detailedMessage('system',`批改失败：${err.message || err}。再试一次？`,captureScope));
     if (state.conversationKey === conversationKey) renderChatMessages(messages);
@@ -1838,7 +1904,9 @@ async function regenerateAIAnswer() {
   state.isThinking = true;
   setAIControlsBusy(true, "AI 正在生成解析…");
   try {
-    const answer = await callAI(prompt, "feedback", {requiresImage:questionRequiresImage(rec,qIndex)});
+    if (!await confirmed() || rec!==state.currentRecord || qIndex!==state.currentQIndex) return;
+    const answer = await callAI(prompt, "feedback", {requiresImage:questionRequiresImage(rec,qIndex),guard:confirmed});
+    if (!currentPage()) return;
     // 写入 in-memory（不落到 data 文件）
     if (!rec.ai_answers) rec.ai_answers = {};
     rec.ai_answers[String(qIndex)] = answer;
@@ -1857,7 +1925,8 @@ async function regenerateAIAnswer() {
   }
 }
 
-function syncAnswerUpstream(rec, qIndex, text) {
+async function syncAnswerUpstream(rec, qIndex, text) {
+  if (!getAuthedIdentity() || !await confirmed()) return;
   const identity = questionIdentity(rec, qIndex);
   const sourceRec = identity.sourceRecord;
   getAuthedIdentity()?.syncProgress?.({
@@ -1876,22 +1945,32 @@ function syncAnswerUpstream(rec, qIndex, text) {
   })?.catch?.(() => {});
 }
 
-function archiveConversation(identity = currentQuestionIdentity(), providedMessages = null) {
+async function archiveConversation(identity = currentQuestionIdentity(), providedMessages = null) {
+  if (!getAuthedIdentity() || !await confirmed()) return;
   if (!identity?.sourceRecordId) return;
   const rec = identity.sourceRecord;
   const qIndex = identity.sourceQIndex;
   const key = `${identity.sourceRecordId}#${qIndex}`;
   const messages = providedMessages || state.conversations[key];
-  if (!messages.length) return;
+  if (!messages?.length) return;
   const owner=window.BdfzLearningRecords?.scope;
   if(!owner || messages.some(message=>message.captureScope!==owner))return;
+  // A new turn may extend a legacy snapshot, but never replace it with just this tab's turns.
+  const sessionKey = `${SITE_KEY}-${identity.sourceRecordId}-q${qIndex}`;
+  if (workspace?.history.loading || workspace?.history.partial) return;
+  const archive = workspace?.history.archives.find(row=>row.siteKey===SITE_KEY && row.recordKind==='conversation' &&
+    (row.sessionKey || row.recordKey)===sessionKey);
+  const combined = new Map();
+  for (const m of archive?.payload?.messages || []) combined.set(m.id || Symbol(),m);
+  for (const m of loadLocalChat(identity.sourceRecordId,qIndex)) if (m.captureScope===owner) combined.set(m.id,m);
+  for (const m of messages) combined.set(m.id,m);
   getAuthedIdentity()?.recordConversation?.({
     siteKey: SITE_KEY,
     sessionKey: `${SITE_KEY}-${identity.sourceRecordId}-q${qIndex}`,
     title: questionLabel(rec, qIndex).slice(0, 80),
     summary: messages[messages.length - 1]?.content?.slice(0, 120) || "高考对话",
     sourceUrl: window.location.href,
-    messages: messages.map(m => ({ id:m.id, role:m.role, content:m.content, createdAt:m.createdAt })),
+    messages: [...combined.values()].map(m => ({ id:m.id, role:m.role, content:m.content, createdAt:m.createdAt })),
     meta: { recordId: identity.sourceRecordId, qIndex },
   })?.catch?.(() => {});
 }
@@ -1971,31 +2050,19 @@ function initCatalog() {
 function initWorkpadBindings() {
   // 答案自动保存
   const answerInput = $("#user-answer");
-  const debouncedSave = debounce(({ text, identity, rec, qIndex }) => {
-    saveLocalAnswer(identity.sourceRecordId, identity.sourceQIndex, text);
-    syncAnswerUpstream(rec, qIndex, text);
-    flashStatus("已自动保存");
-  }, 800);
   answerInput?.addEventListener("input", (e) => {
-    if (e.target.value) flashStatus("……");
-    if (!state.currentRecord) return;
+    if (!state.currentRecord || !currentPage()) return;
+    const identity = currentQuestionIdentity();
+    if (saveLocalAnswer(identity.sourceRecordId, identity.sourceQIndex, e.target.value)) flashStatus("草稿已保存到本机");
     detailedDraft(e.target.value,'student_answer',e.inputType || '');
-    debouncedSave({
-      text: e.target.value,
-      identity: currentQuestionIdentity(),
-      rec: state.currentRecord,
-      qIndex: state.currentQIndex,
-    });
   });
 
   $("#save-answer-btn")?.addEventListener("click", () => {
-    if (!state.currentRecord) return;
+    if (!state.currentRecord || !currentPage()) return;
     const text = answerInput.value;
     detailedCapture('answer.save',{text},{status:'succeeded'});
     const identity = currentQuestionIdentity();
-    saveLocalAnswer(identity.sourceRecordId, identity.sourceQIndex, text);
-    syncAnswerUpstream(state.currentRecord, state.currentQIndex, text);
-    flashStatus("已保存到本地与账号");
+    if (saveLocalAnswer(identity.sourceRecordId, identity.sourceQIndex, text)) flashStatus("草稿已保存到本机");
   });
 
   $("#copy-answer-btn")?.addEventListener("click", () => {
@@ -2031,11 +2098,14 @@ function initWorkpadBindings() {
     const input = $("#chat-input");
     const v = input.value.trim();
     if (!v) return;
-    input.value = "";
     dispatchChat(v);
   });
 
-  $("#chat-input")?.addEventListener("input", e => detailedDraft(e.target.value,"student_chat_draft",e.inputType || ""));
+  $("#chat-input")?.addEventListener("input", e => {
+    if (!state.currentRecord || !currentPage()) return;
+    writeDraft('ask:'+state.conversationKey, e.target.value);
+    detailedDraft(e.target.value,"student_chat_draft",e.inputType || "");
+  });
   $("#chat-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -2125,6 +2195,10 @@ function initCustomDialog() {
 }
 
 async function init() {
+  const {openWorkspace} = await import('./practice-history.js?v=20261226');
+  workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:showHistory});
+  if (!workspace) return;
+  state.identityAuthenticated = workspace.signed;
   initDetailedCapture();
   initThemePicker();
   initCustomDialog();
@@ -2142,16 +2216,20 @@ async function init() {
   }
   initCatalog();
 
-  await refreshIdentityAuthentication();
+  if (!currentPage()) return;
 
   // 挂载 user-center 浮窗
   try { getIdentity()?.mount?.({ siteKey: SITE_KEY }); } catch (_) {}
 
   // 拉远端进度（如果已登录）
   await hydrateProgressFromServer();
+  if (!currentPage()) return;
+  void workspace.load();
 
   // 尝试恢复上次位置
+  restoring = true;
   await restoreLastPosition();
+  if (!currentPage()) return;
   if (!state.currentRecord) {
     const availableYears = [...new Set(state.data.map((rec) => Number(rec.year)))]
       .filter((year) => Number.isFinite(year) && year !== 9999)
@@ -2160,6 +2238,7 @@ async function init() {
     if (defaultYear) await selectYearExam(defaultYear);
     else if (state.data[0]) await selectRecord(state.data[0].id);
   }
+  restoring = false;
 }
 
 function progressState(item) {
@@ -2174,7 +2253,7 @@ function mergeReadProgress(recordId, status) {
 
 function restoreLegacyLocalProgress() {
   try {
-    const legacy = JSON.parse(localStorage.getItem("gaokao_read_progress") || "{}");
+    const legacy = JSON.parse(localStorage.getItem(storageName("gaokao_read_progress")) || "{}");
     const groups = new Map();
     for (const rec of state.data) {
       const key = `${rec.key}-${rec.year}`;
@@ -2194,7 +2273,8 @@ async function hydrateProgressFromServer() {
   const id = getAuthedIdentity();
   if (!id?.api) return;
   try {
-    const res = await id.api(`/api/progress?site=${encodeURIComponent(SITE_KEY)}`);
+    const path = `/api/progress?site=${encodeURIComponent(SITE_KEY)}`;
+    const res = workspace ? await workspace.read(path) : await id.api(path);
     if (!Array.isArray(res?.items)) return;
     const aliases = new Map();
     const legacyCounts = new Map();
@@ -2211,6 +2291,8 @@ async function hydrateProgressFromServer() {
     const years = new Set(state.data.map((rec) => Number(rec.year)));
     for (const it of res.items) {
       if (it?.siteKey !== SITE_KEY) continue;
+      const answer = /^answer-(.+)-q(\d+)$/.exec(it.itemKey);
+      if (answer && workspace) workspace.history.progress.set(answer[1]+'#'+answer[2], {done:progressState(it)==='done',text:it.meta?.text});
       let recId = aliases.get(it.itemKey);
       const exam = String(it.itemKey || "").match(/^paper-exam-(\d+)$/);
       if (!recId && exam && years.has(Number(exam[1]))) recId = `exam-${exam[1]}`;
@@ -2225,7 +2307,7 @@ async function restoreLastPosition() {
   // 用户已经手动选择了题目就别覆盖
   if (state.currentRecord) return;
   let saved = null;
-  try { saved = JSON.parse(localStorage.getItem("gk_last_position") || "null"); } catch (_) {}
+  try { saved = JSON.parse(localStorage.getItem(storageName("gk_last_position")) || "null"); } catch (_) {}
   const restorePayload = async (payload) => {
     if (!payload?.recordId) return false;
     const examMatch = String(payload.recordId).match(/^exam-(\d+)$/);
@@ -2242,9 +2324,9 @@ async function restoreLastPosition() {
   const id = getAuthedIdentity();
   if (id?.api) {
     try {
-      const res = await id.api(`/api/data-records?site=${encodeURIComponent(SITE_KEY)}&recordKey=gk-last-position`);
+      const res = await workspace.read('/api/data-records?site=gk&kind=event&limit=200');
       if (state.currentRecord) return;
-      const item = res?.items?.[0];
+      const item = res?.records?.find(row=>row.siteKey==="gk" && row.recordKey==="gk-last-position");
       const payload = item?.payload || {};
       await restorePayload(payload);
     } catch (_) {}
