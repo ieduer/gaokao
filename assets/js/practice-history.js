@@ -72,7 +72,17 @@ export function remoteDrafts(operations,scope,resourceKey) {
 // Each editor writes its own slot, superseding only the exact revision it opened.
 // A sibling edit stays available even after another tab submits the same text.
 export function draftStore(storage, prefix, uuid, backup) {
-  const opened = new Map(), pending = new Map();
+  const opened = new Map(), pending = new Map(), retired = new Set();
+  function reconcile(operations,scope) {
+    // The tab backup can disappear while the older disk slot survives. The
+    // account journal is authoritative only for the exact revisions it links.
+    for (const op of operations) {
+      if (!scope || op.scope!==scope || op.siteKey!=='gk') continue;
+      if (['answer.save','draft.edit'].includes(op.action) && op.revisesOperationId) retired.add(op.revisesOperationId);
+      if (['answer.submit','question.submit'].includes(op.action) && op.parentOperationId) retired.add(op.parentOperationId);
+    }
+  }
+  const obsolete = row => !!row?.operationId && retired.has(row.operationId);
   function heads(key) {
     const name = prefix + 'draft:' + key + ':', rows = new Map(), replaced = new Set();
     for (const store of [storage,backup]) {
@@ -87,7 +97,7 @@ export function draftStore(storage, prefix, uuid, backup) {
     }
     for (const [k,row] of pending) if (k.startsWith(name)) rows.set(k,row);
     for (const row of rows.values()) if (row.parent) replaced.add(row.parent);
-    return [...rows.values()].filter(r=>!replaced.has(r.id)).sort((a,b)=>b.time-a.time);
+    return [...rows.values()].filter(r=>!replaced.has(r.id) && !obsolete(r)).sort((a,b)=>b.time-a.time);
   }
   function open(key) {
     const rows = heads(key);
@@ -118,7 +128,7 @@ export function draftStore(storage, prefix, uuid, backup) {
     }
     return row.id;
   }
-  return {open, heads, write, current:key=>opened.get(key)?.row};
+  return {open, heads, write, reconcile, obsolete, current:key=>opened.get(key)?.row};
 }
 
 export async function openWorkspace({ready, invalidate, refresh}) {
@@ -231,7 +241,10 @@ export async function openWorkspace({ready, invalidate, refresh}) {
       history.after = res.nextCursor;
     }
     history.loading=false;
-    if (same()) refresh();
+    if (same()) {
+      drafts.reconcile(history.operations,scope);
+      refresh();
+    }
   }
   let backup;
   try { backup = window.sessionStorage; } catch {}

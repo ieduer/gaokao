@@ -84,5 +84,11 @@ test('when local writes fail the submitted id follows the input across edits and
     assert.equal(open().open(key).text,'B');
     assert.throws(()=>page.write(key,'',true),/quota/);
     assert.equal(open().open(key).sent,true);
+    const fresh=draftStore(disk,'owner:',()=>String(++n),store());
+    assert.equal(fresh.open(key).text,'A');
+    fresh.reconcile([{...op('second','draft.edit',{text:'B'}),revisesOperationId:'first'},
+      op('third',key.startsWith('ask')?'question.submit':'answer.submit',{text:'B'},'second')],'a');
+    assert.equal(fresh.obsolete(fresh.current(key)),true);
+    assert.equal(fresh.open(key),undefined);
   }
 });

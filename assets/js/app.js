@@ -95,6 +95,26 @@ function clearPractice() {
   for (const el of $$('main textarea, main input, #custom-dialog textarea, #custom-dialog input')) el.value = '';
   for (const el of $$('#chat-messages,#attempt-history,#questions,#active-question,#catalog-tree,#ai-answer-body,#passage')) el.replaceChildren();
 }
+function refreshAfterRead() {
+  if (!state.currentRecord || !state.conversationKey || !currentPage()) return;
+  // A later cursor may supersede a draft opened earlier. Never replace a new edit.
+  for (const [kind,selector] of [['answer','#user-answer'],['ask','#chat-input']]) {
+    const field=kind+':'+state.conversationKey;
+    const row=readDraft(field), input=$(selector);
+    if (!workspace.drafts.obsolete(row) || row.text!==input?.value) continue;
+    const next=readDraft(field,true);
+    input.value=kind==='ask' && next?.sent ? '' : next?.text || '';
+    if (kind==='answer') {
+      input._unmountQuestionParts?.();
+      const rec=state.currentRecord;
+      const q=rec.questions?.find(x=>Number(x.qIndex)===state.currentQIndex);
+      if (q) mountQuestionParts(input,q,(_text,start,end)=>renderQuestionBody(rec,q,{start,end}));
+      setText($('#answer-status'), input.value ? '已自动保存' : '');
+    }
+  }
+  showHistory();
+}
+
 function showHistory() {
   if (!workspace || !state.currentRecord || !state.conversationKey) return;
   const key = state.conversationKey;
@@ -2207,7 +2227,7 @@ function initCustomDialog() {
 
 async function init() {
   const {openWorkspace} = await import('./practice-history.js?v=20261226');
-  workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:showHistory});
+  workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:refreshAfterRead});
   if (!workspace) return;
   state.identityAuthenticated = workspace.signed;
   initDetailedCapture();
@@ -2225,8 +2245,6 @@ async function init() {
     $("#catalog-tree").innerHTML = `<p class="catalog-empty" style="color:var(--danger)">题目数据加载失败：${escapeHtml(err.message)}</p>`;
     return;
   }
-  initCatalog();
-
   if (!currentPage()) return;
 
   // 挂载 user-center 浮窗
@@ -2235,7 +2253,9 @@ async function init() {
   // 拉远端进度（如果已登录）
   await hydrateProgressFromServer();
   if (!currentPage()) return;
-  void workspace.load();
+  await workspace.load();
+  if (!currentPage()) return;
+  initCatalog();
 
   // 尝试恢复上次位置
   restoring = true;
