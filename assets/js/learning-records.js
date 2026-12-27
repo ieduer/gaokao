@@ -58,12 +58,12 @@
           const identity=root.BdfzIdentity;
           if(!identity?.createLearningRecorder)throw failure('LEARNING_RECORDER_NOT_READY');
           const session=await identity.getSession();
-          if(!session?.authenticated)throw failure('LEARNING_LOGIN_REQUIRED');
+          if(!session?.authenticated)throw failure(session?.authenticated===false?'LEARNING_LOGIN_REQUIRED':'LEARNING_SESSION_UNAVAILABLE');
           const r=await identity.createLearningRecorder({siteKey,onState:notify});
           if(epoch!==generation){r.close();throw failure('LEARNING_IDENTITY_CHANGED');}
           recorder=r;
           await drain(r);void r.flush().catch(()=>{});return r;
-        })().catch(error=>{if(epoch===generation)ready=null;notify({status:'needs_attention',code:error.code||'LEARNING_RECORDING_UNAVAILABLE'});throw error;});
+        })().catch(error=>{if(epoch===generation){ready=null;notify({status:'needs_attention',code:error.code||'LEARNING_RECORDING_UNAVAILABLE'});}throw error;});
       }
       return ready;
     }
@@ -92,8 +92,12 @@
   if(siteKey==='kz'){root.KzLearningRecordsFactory=root.BdfzLearningRecordsFactory;root.KzLearningRecords=root.BdfzLearningRecords;}
   root.addEventListener?.('bdfz:session-invalidated',()=>root.BdfzLearningRecords.invalidate());
   root.addEventListener?.('pagehide',()=>root.BdfzLearningRecords.invalidate());
-  const resume=()=>{void root.BdfzLearningRecords.resume().catch(()=>{});};
+  // Once mounted, the workspace owns foreground checks and queue recovery.
+  // Standalone capture keeps its existing focus and online behavior.
+  let managed=false;
+  root.BdfzLearningRecords.manageLifecycle=()=>{managed=true;};
+  const resume=()=>{if(!managed)void root.BdfzLearningRecords.resume().catch(()=>{});};
   root.addEventListener?.('pageshow',event=>{if(event.persisted)resume();});
   root.addEventListener?.('online',resume);
-  root.addEventListener?.('focus',()=>{root.BdfzLearningRecords.invalidate();resume();});
+  root.addEventListener?.('focus',()=>{if(managed)return;root.BdfzLearningRecords.invalidate();resume();});
 })(typeof window==='undefined'?globalThis:window);

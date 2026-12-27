@@ -161,21 +161,42 @@ export function draftStore(storage, prefix, uuid, backup) {
 }
 
 export async function openWorkspace({ready, invalidate, refresh}) {
-  const identity = window.BdfzIdentity, recorder = window.BdfzLearningRecords;
+  const recorder = window.BdfzLearningRecords;
+  recorder?.manageLifecycle?.();
   const markerKey = 'gk:active-workspace';
-  let closed = false, generation = 0, checking = false, owner, scope, markerValue;
-  let storage;
+  let closed = false, generation = 0, checking = true, owner, scope, markerValue;
+  let storage, retry, inFlight;
   try { storage = window.localStorage; } catch {}
   const notice = document.getElementById('practice-notice');
+  const sync = document.getElementById('learning-record-notice');
+  let reopenDialog;
   const cover = value => {
-    for (const node of document.querySelectorAll('#main,#catalog,#custom-dialog,.site-header')) {
+    // A modal makes everything outside it inert, including the reconnect button.
+    if (value) {
+      const modal = document.querySelector?.('#custom-dialog[open], #print-dialog[open]');
+      if (modal) {
+        reopenDialog = modal;
+        modal.close();
+      }
+    }
+    notice.classList?.toggle('practice-locked', value);
+    for (const node of document.querySelectorAll('#main,#catalog,#catalog-backdrop,#custom-dialog,.site-header')) {
       node.inert = value;
       node.style.visibility = value ? 'hidden' : '';
+    }
+    // A recorder failure is a separate problem. Never offer a save as an identity retry.
+    if (sync?.style) sync.style.display = value ? 'none' : '';
+    if (!value && reopenDialog) {
+      reopenDialog.showModal();
+      reopenDialog = null;
     }
   };
   const stop = () => {
     if (closed) return;
     closed = true;
+    generation++;
+    const wake = retry;
+    retry = null;
     cover(true);
     recorder?.invalidate();
     invalidate();
@@ -185,7 +206,32 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     link.href = location.href;
     link.textContent = '重新打开练习';
     notice.append(link);
+    if (markerValue===undefined) wake?.();
   };
+  const pause = action => {
+    if (closed) return;
+    checking = true;
+    cover(true);
+    retry = action;
+    notice.hidden = false;
+    notice.textContent = markerValue===undefined
+      ? '暂时无法确认登录状态，请检查网络后重试。'
+      : '暂时无法确认登录状态，练习已保留。请检查网络后重试。';
+    const button = document.createElement('button');
+    button.id = 'practice-retry';
+    button.type = 'button';
+    button.className = 'secondary-btn';
+    button.textContent = '重新连接';
+    button.onclick = reconnect;
+    notice.append(button);
+  };
+  function reconnect() {
+    if (!retry || closed || document.hidden) return;
+    const action = retry;
+    retry = null;
+    notice.textContent = '正在确认登录状态…';
+    action();
+  }
   cover(true);
   window.addEventListener('bdfz:session-invalidated', () => {
     try { storage?.setItem(markerKey, crypto.randomUUID()); } catch {}
@@ -194,57 +240,160 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   window.addEventListener('storage', e => {
     if (e.key === null || (e.key === markerKey && e.newValue !== markerValue)) stop();
   });
+  window.addEventListener('online', () => {
+    if (retry) reconnect();
+    else if (markerValue!==undefined) resume();
+  });
+
+  // A transport error, a missing response and an explicit signed-out session are distinct.
+  const bounded = async (read, ms) => {
+    let timer;
+    try {
+      return await Promise.race([read(), new Promise(resolve => { timer = setTimeout(()=>resolve(null), ms); })]);
+    } catch (err) {
+      if ([401,403].includes(err?.status) || err?.code==='LEARNING_LOGIN_REQUIRED') stop();
+      return null;
+    } finally { clearTimeout(timer); }
+  };
   const session = async () => {
-    const s = await identity?.getSession?.().catch(()=>null);
+    const s = await bounded(()=>window.BdfzIdentity?.getSession?.(), 6000);
     return s?.authenticated ? s.user?.slug || null : s?.authenticated === false ? '' : null;
   };
-  owner = await session();
-  scope = owner ? await ready() : null;
-  const signed = !!(owner && scope);
-  // No fallback to unscoped device keys or another account on an offline/guest page.
-  let guest = crypto.randomUUID();
-  try {
-    if (signed) sessionStorage.removeItem('gk:guest');
-    else if (owner==='') {
-      guest = sessionStorage.getItem('gk:guest') || guest;
-      sessionStorage.setItem('gk:guest',guest);
-    }
-  } catch {}
-  const prefix = 'gk:v2:' + (signed ? scope : guest) + ':';
-  markerValue = signed ? scope : 'guest';
+  // Give an already running preparation time to finish. Never fall back to an
+  // anonymous workspace (or broadcast a guest marker) on an inconclusive read.
+  const readScope = () => bounded(async () => {
+    if (recorder?.scope) return recorder.scope;
+    if (!recorder?.prepare) return ready();
+    return (await recorder.prepare())?.scope || null;
+  }, 20000);
   const same = () => {
     if (closed) return false;
     try { if (storage && storage.getItem(markerKey)!==markerValue) stop(); } catch {}
     if (recorder?.scope && recorder.scope!==scope) stop();
     return !closed;
   };
-  const confirm = async () => {
-    if (!same()) return false;
-    const next = await session();
-    if (next!==owner || (signed && (await ready())!==scope)) stop();
-    return same();
-  };
-  if (closed || (await session())!==owner || (signed && recorder?.scope!==scope)) { stop(); return null; }
+  let signed = false;
+  function reveal() {
+    retry = null;
+    checking = false;
+    notice.hidden = signed;
+    notice.textContent = signed ? '' : '身份未确认。仅在本页暂存，登录后请重新打开练习。';
+    cover(false);
+  }
+
+  // Resolve the initial owner twice around recorder creation, before reading
+  // any scoped drafts. A retry continues this initialization exactly once.
+  async function start() {
+    if (closed) return false;
+    const first = await session();
+    if (closed || first===null) return false;
+    if (owner!==undefined && owner!==first) { stop(); return false; }
+    owner = first;
+    const initial = owner ? await readScope() : null;
+    if (closed || (owner && !initial)) return false;
+    const second = await session();
+    if (closed || second===null) return false;
+    if (second!==owner || (owner && recorder?.scope!==initial)) { stop(); return false; }
+    scope = initial;
+    return true;
+  }
+  notice.hidden = false;
+  notice.textContent = '正在确认登录状态…';
+  while (!await start()) {
+    if (closed) return null;
+    if (!window.BdfzIdentity || !recorder) {
+      notice.hidden = false;
+      notice.textContent = '登录服务暂时无法加载，请检查网络。';
+      const link = document.createElement('a');
+      link.href = location.href;
+      link.textContent = '重新加载';
+      notice.append(link);
+      return null;
+    }
+    await new Promise(resolve=>pause(resolve));
+    // A deadline does not cancel a stuck recorder promise. Retire it before
+    // the next user-driven attempt, never after a confirmed account change.
+    if (!closed && owner && !recorder.scope) recorder.invalidate();
+  }
+  signed = !!(owner && scope);
+  let guest = crypto.randomUUID();
+  try {
+    if (signed) sessionStorage.removeItem('gk:guest');
+    else {
+      guest = sessionStorage.getItem('gk:guest') || guest;
+      sessionStorage.setItem('gk:guest',guest);
+    }
+  } catch {}
+  const prefix = 'gk:v2:' + (signed ? scope : guest) + ':';
+  markerValue = signed ? scope : 'guest';
   try { storage?.setItem(markerKey, markerValue); } catch {}
-  const suspend = () => { generation++; checking = true; cover(true); };
-  const resume = async () => {
+
+  const suspend = () => {
+    generation++;
+    checking = true;
+    inFlight = null;
+    cover(true);
+  };
+  async function verify(n) {
+    const current = () => n===generation && same();
+    const next = await session();
+    if (!current()) return false;
+    if (next===null) return null;
+    if (next!==owner) { stop(); return false; }
+    if (signed && !recorder?.scope) {
+      const actual = await readScope();
+      if (!current()) return false;
+      if (!actual) return null;
+      if (actual!==scope) { stop(); return false; }
+      // A slow recorder can finish after another account has signed in.
+      const last = await session();
+      if (!current()) return false;
+      if (last===null) return null;
+      if (last!==owner) { stop(); return false; }
+    }
+    return current();
+  }
+  async function confirm() {
+    if (!same() || checking) return false;
+    const n = generation;
+    const ok = await verify(n);
+    if (ok===null && n===generation) { suspend(); pause(resume); }
+    return ok===true && n===generation && !checking;
+  }
+  function resume() {
+    if (closed || document.hidden || inFlight) return;
     suspend();
     const n = generation;
-    if (await confirm() && n===generation && !document.hidden) { checking=false; cover(false); }
-  };
+    retry = null;
+    notice.hidden = false;
+    notice.textContent = '正在确认登录状态…';
+    if (signed) recorder.invalidate();
+    else if (recorder?.scope) { stop(); return; }
+    // A slow check may still succeed. Offer a retry without destroying its result.
+    const slow = setTimeout(()=>{
+      if (n===generation) pause(()=>{ inFlight = null; resume(); });
+    }, 4000);
+    inFlight = verify(n).then(ok=>{
+      if (closed || n!==generation || document.hidden) return;
+      if (ok) reveal();
+      else pause(resume);
+    }).finally(()=>{
+      clearTimeout(slow);
+      if (n===generation) inFlight = null;
+    });
+  }
   window.addEventListener('pagehide', suspend);
-  window.addEventListener('pageshow', e=>{ if(e.persisted) void resume(); });
+  window.addEventListener('pageshow', e=>{ if(e.persisted) resume(); });
   window.addEventListener('focus', resume);
-  document.addEventListener('visibilitychange', ()=>document.hidden ? suspend() : void resume());
-  if (document.hidden) suspend(); else cover(false);
-  notice.hidden = signed;
-  if (!signed) notice.textContent = '身份未确认。仅在本页暂存，登录后请重新打开练习。';
+  document.addEventListener('visibilitychange', ()=>document.hidden ? suspend() : resume());
+  if (document.hidden) suspend(); else reveal();
   const history = {operations:[], archives:[], progress:new Map(), after:0, partial:false, loading:false};
   const read = async path => {
     if (!signed || !same()) return null;
     try {
-      const response = await identity.api(path);
+      const response = await window.BdfzIdentity.api(path);
       if (await confirm()) return response;
+      history.partial = true;
     } catch (err) {
       if ([401,403].includes(err.status)) stop();
       history.partial = true;

@@ -2262,7 +2262,7 @@ function initCustomDialog() {
 }
 
 async function init() {
-  const {openWorkspace} = await import('./practice-history.js?v=20261226-chat');
+  const {openWorkspace} = await import('./practice-history.js?v=20261227-reconnect');
   workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:refreshAfterRead});
   if (!workspace) return;
   state.identityAuthenticated = workspace.signed;

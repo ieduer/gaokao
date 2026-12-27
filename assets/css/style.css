@@ -1330,4 +1330,15 @@ body.catalog-open .catalog-backdrop {
   line-height: 1.7;
 }
 #attempt-history h4 { margin-block-end: .25rem; }
-#practice-notice { padding: 1rem; text-align: center; }
+#practice-notice { padding: 1rem; text-align: center; line-height: 1.7; }
+#practice-notice.practice-locked {
+  position: fixed;
+  z-index: 100;
+  inset: 0;
+  margin: 0;
+  overflow: auto;
+  padding-top: 18vh;
+  background: var(--bg);
+}
+#practice-notice > a { margin-inline-start: .5rem; }
+#practice-retry { display: block; margin: .75rem auto 0; min-height: 44px; }

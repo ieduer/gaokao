@@ -109,3 +109,105 @@ test('same account and question chat is restored in turn order, without duplicat
   assert.deepEqual(chatFor('r#2','me',[archive],[]),[]);
   assert.deepEqual(chatFor('r#1','me',[{...archive,siteKey:'other'},{...archive,recordKind:'progress'}],[]),[]);
 });
+
+// Exercise the actual foreground lifecycle with an isolated clock and account.
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+const historyModule = readFileSync(new URL('../assets/js/practice-history.js',import.meta.url),'utf8');
+const settle = () => new Promise(resolve=>setImmediate(resolve));
+function workspaceFixture() {
+  const events = new EventTarget(), timers = new Map(), values = new Map();
+  const node = () => ({style:{}, append(el){this.child=el;}});
+  const notice = node(), sync = node(), main = node(), modal = {
+    open:false,close(){this.open=false;},showModal(){this.open=true;},
+  };
+  const document = {
+    hidden:false, addEventListener:events.addEventListener.bind(events),
+    getElementById:id=>id==='practice-notice'?notice:sync, createElement:node,
+    querySelectorAll:()=>[main], querySelector:()=>modal.open?modal:null,
+  };
+  const f = {owner:'a',scope:'one',calls:0,cleared:0,main,modal,notice,sync,values,
+    fire:name=>events.dispatchEvent(new Event(name)),
+    expire:ms=>{const fn=[...timers].find(([,n])=>n===ms)?.[0];assert.ok(fn);fn();}};
+  const recorder = {
+    scope:null,invalidate(){this.scope=null;},
+    async prepare(){await f.delay;this.scope=f.scope;return this;},
+  };
+  events.BdfzLearningRecords=recorder;
+  events.BdfzIdentity={
+    async getSession(){
+      f.calls++;
+      if (f.failure) throw f.failure;
+      return f.owner ? {authenticated:true,user:{slug:f.owner}} : {authenticated:false};
+    },
+    async api(){throw {status:f.status};}
+  };
+  events.localStorage={getItem:key=>values.get(key),setItem:(key,v)=>values.set(key,v)};
+  const context=vm.createContext({window:events,document,location:{href:'https://example.test/'},crypto,
+    setTimeout:(fn,n)=>{timers.set(fn,n);return fn;},clearTimeout:id=>timers.delete(id)});
+  vm.runInContext(historyModule.replaceAll('export ',''),context);
+  f.start=()=>context.openWorkspace({invalidate:()=>{f.cleared++;},refresh(){}});
+  return f;
+}
+test('a failed focus check preserves the workspace, modal and draft until the same owner reconnects',async()=>{
+  const f=workspaceFixture(),w=await f.start();
+  w.drafts.write('answer:q','draft');f.modal.open=true;
+  f.failure=new TypeError('offline');
+  f.fire('focus');await settle();
+  assert.ok(!w.active() && f.main.inert && !f.modal.open && !f.cleared);
+  assert.equal(f.sync.style.display,'none');
+  assert.equal(await w.confirm(),false);
+  f.failure=null;
+  const calls=f.calls;
+  f.notice.child.onclick();f.fire('focus');await settle();
+  assert.equal(f.calls-calls,2);
+  assert.ok(w.active() && f.modal.open && !f.main.inert && f.notice.hidden);
+  assert.equal(w.drafts.current('answer:q').text,'draft');
+});
+test('slow verified scope recovers after the 4s hint with no user action',async()=>{
+  const f=workspaceFixture(),w=await f.start();
+  let resolve;f.delay=new Promise(done=>resolve=done);
+  f.fire('focus');await settle();f.expire(4000);
+  assert.equal(f.notice.child.id,'practice-retry');
+  assert.ok(!f.cleared && !w.active());
+  resolve();await settle();
+  assert.ok(w.active() && !f.main.inert);
+});
+test('unknown session on boot never broadcasts guest or adopts unconfirmed records',async()=>{
+  const f=workspaceFixture();f.failure=new TypeError('offline');
+  const boot=f.start();await settle();
+  assert.equal(f.values.size,0);
+  f.failure=null;f.fire('online');
+  const w=await boot;
+  assert.ok(w.signed && w.active());
+  assert.equal(f.values.get('gk:active-workspace'),'one');
+});
+test('an expired recorder startup can be retried under the same owner',async()=>{
+  const f=workspaceFixture();f.delay=new Promise(()=>{});
+  const boot=f.start();await settle();f.expire(20000);await settle();
+  assert.equal(f.values.size,0);f.delay=null;f.notice.child.onclick();
+  assert.ok((await boot).active());
+});
+test('an explicit logout cancels even a late successful verification',async()=>{
+  const f=workspaceFixture(),w=await f.start();
+  let resolve;f.delay=new Promise(done=>resolve=done);
+  f.fire('focus');await settle();f.fire('bdfz:session-invalidated');resolve();await settle();
+  assert.equal(f.cleared,1);assert.ok(!w.active() && f.main.inert);
+  assert.equal(f.notice.child.textContent,'重新打开练习');
+});
+test('confirmed logout, owner or scope changes and authorization denial stay closed',async()=>{
+  for (const change of [{owner:''},{owner:'b'},{scope:'two'},{status:401},{status:403}]) {
+    const f=workspaceFixture(),w=await f.start();
+    Object.assign(f,change);
+    if (change.status) await w.read('/api/progress'); else f.fire('focus');
+    await settle();f.owner='a';f.scope='one';f.fire('online');await settle();
+    assert.ok(!w.active() && f.main.inert && f.cleared===1);
+  }
+});
+test('guest network errors can recover without attaching the guest draft to a login',async()=>{
+  const f=workspaceFixture();f.owner='';
+  const w=await f.start();f.failure=new TypeError('offline');
+  assert.equal(await w.confirm(),false);assert.ok(f.main.inert);
+  f.failure=null;f.fire('online');await settle();assert.ok(w.active() && !w.signed);
+  f.owner='b';f.fire('focus');await settle();assert.equal(f.cleared,1);
+});
