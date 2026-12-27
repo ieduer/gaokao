@@ -23,7 +23,7 @@ const appSource=readFileSync(new URL('../assets/js/app.js',import.meta.url),'utf
 const IMPORTS=["import { mountQuestionParts, questionParts } from './question-parts.js?v=20261028-question-blanks';","import { renderQuestionBlanks } from './question-blanks.js';","import { answerVersionSpecs, versionsForQuestion, reviewForQuestion } from './answer-versions.js';"];
 const historySource=readFileSync(new URL('../assets/js/practice-history.js',import.meta.url),'utf8');
 const app=IMPORTS.reduce((source,line)=>source.replace(line,''),appSource)
-  .replace("import('./practice-history.js?v=20261227-newtab')",'window.historyModule');
+  .replace("import('./practice-history.js?v=20261227-batch')",'window.historyModule');
 const HTML='<!doctype html><html lang="zh-CN"><title>AI 高考</title></html>';
 
 // A deployment's static files; a path it does not have answers with the site HTML, as Pages does.

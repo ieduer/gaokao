@@ -136,6 +136,7 @@ function workspaceFixture() {
     async prepare(){await f.delay;this.scope=f.scope;return this;},
   };
   events.BdfzLearningRecords=recorder;
+  f.recorder=recorder;
   events.BdfzIdentity={
     async getSession(){
       f.calls++;
@@ -143,7 +144,7 @@ function workspaceFixture() {
       if (f.failure) throw f.failure;
       return f.owner ? {authenticated:true,user:{slug:f.owner}} : {authenticated:false};
     },
-    async api(){throw {status:f.status};}
+    async api(path, options){if (f.api) return f.api(path, options); throw {status:f.status};}
   };
   events.localStorage={getItem:key=>values.get(key),setItem:(key,v)=>values.set(key,v)};
   const context=vm.createContext({window:events,document,location:{href:'https://example.test/'},crypto,
@@ -283,4 +284,101 @@ test('do not spend the automatic new-tab attempt while the browser is offline',a
   assert.equal(f.calls,1);assert.ok(!f.values.size);
   f.failure=null;f.network.onLine=true;f.fire('online');
   assert.ok((await boot).active());
+});
+
+test('opening reads overlap and remain private until the final independent owner check',async()=>{
+  const f=workspaceFixture(), w=await f.start();
+  const release=Promise.withResolvers(), verify=Promise.withResolvers(), requests=[];
+  f.onSession=n=>n===3 ? verify.promise : undefined;
+  f.api=async path=>{
+    requests.push(path);
+    await release.promise;
+    if(path.startsWith('/api/learning-operations')) return {items:[
+      {siteKey:'gk',operation:{scope:'one',action:'answer.save'}},
+      {siteKey:'gk',operation:{scope:'other',action:'answer.save'}},
+    ], nextCursor:null};
+    return {items:[], records:[{siteKey:'gk'}]};
+  };
+  const pending=w.loadInitial(true);
+  assert.equal(requests.length,4);
+  assert.equal(f.calls,2);
+  release.resolve();await settle();
+  assert.equal(w.history.archives.length,0);
+  assert.equal(w.history.operations.length,0);
+  assert.equal(f.calls,3);
+  verify.resolve();const snapshot=await pending;
+  assert.equal(snapshot.events.records.length,1);
+  assert.equal(snapshot.progress.items.length,0);
+  assert.equal(w.history.archives.length,1);
+  assert.equal(w.history.operations.length,1);
+  assert.equal(w.history.operations[0].scope,'one');
+  assert.equal(f.calls,3);
+  assert(await w.confirm());
+  assert.equal(f.calls,4,'a later user action must revalidate');
+});
+
+test('discard the whole opening batch on account change, hidden page, revocation or stale recorder',async()=>{
+  for (const reason of ['switch','guest','scope','logout','hidden','denied','marker']){
+    const f=workspaceFixture(),w=await f.start(), gate=Promise.withResolvers();
+    f.api=async path=>{
+      await gate.promise;
+      if (reason==='denied' && path.includes('progress')) throw {status:403};
+      return {items:[{siteKey:'gk',operation:{scope:'one',action:'answer.save'}}],records:[{}],nextCursor:null};
+    };
+    const pending=w.loadInitial(true);
+    if(reason==='switch')f.owner='b';
+    if(reason==='guest')f.owner='';
+    if(reason==='scope')f.recorder.scope='two';
+    if(reason==='logout')f.fire('bdfz:session-invalidated');
+    if(reason==='hidden'){f.document.hidden=true;f.fire('visibilitychange');}
+    if(reason==='marker')f.marker('other');
+    gate.resolve();assert.equal(await pending,null,reason);
+    assert.equal(w.history.archives.length,0);
+    assert.equal(w.history.operations.length,0);
+    assert.equal(w.history.progress.size,0);
+    assert(!w.active(),reason);
+  }
+});
+
+test('a local position avoids the event read and later cursors retain their original order and limit',async()=>{
+  const f=workspaceFixture(),w=await f.start(),paths=[];
+  f.api=async path=>{
+    paths.push(path);
+    if(path.includes('conversation'))throw new TypeError('temporary');
+    if(path.includes('after=')){
+      const n=Number(path.split('after=')[1]);
+      return {items:[{siteKey:'gk',operation:{scope:'one',action:'answer.save',n}}],nextCursor:n===4?null:n+1};
+    }
+    return {items:[]};
+  };
+  const snapshot=await w.loadInitial(false);
+  assert.equal(snapshot.events,undefined);
+  assert(!paths.some(p=>p.includes('kind=event')));
+  assert.equal(w.history.partial,true);
+  assert.equal(w.history.after,4);
+  assert.equal(f.calls,3);
+  await w.load();
+  assert.equal(f.calls,4);
+  assert.equal(w.history.after,null);
+  assert.deepEqual(Array.from(w.history.operations,x=>x.n),[0,1,2,3,4]);
+});
+
+test('guests never start private opening reads',async()=>{
+  const f=workspaceFixture();f.owner='';
+  const w=await f.start();let reads=0;
+  f.api=async()=>{reads++;};
+  assert.equal(await w.loadInitial(true),null);assert.equal(reads,0);
+});
+
+test('background startup waits for foreground ownership and unblocks safely on logout',async()=>{
+  for (const logout of [false,true]) {
+    const f=workspaceFixture();f.document.hidden=true;
+    const w=await f.start();let started=false;
+    const waiting=w.whenActive().then(ok=>{started=true;return ok;});
+    await settle();assert.equal(started,false);
+    if (logout) f.fire('bdfz:session-invalidated');
+    else { f.document.hidden=false;f.fire('visibilitychange'); }
+    assert.equal(await waiting,!logout);
+    assert.equal(w.active(),!logout);
+  }
 });

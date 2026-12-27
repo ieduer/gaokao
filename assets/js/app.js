@@ -413,9 +413,9 @@ function hexDigest(buffer) {
 
 // The page reads the catalog and only the parts it opens. An older deployment (after a rollback) has no
 // catalog; the full corpus then gives the same version for the same content.
-async function loadContent() {
-  let catalog;
-  try { catalog = await fetchCatalog(); } catch (_) { return loadData(); }
+async function loadContent(pendingCatalog = fetchCatalog().catch(() => null)) {
+  const catalog = await pendingCatalog;
+  if (!catalog) return loadData();
   adoptCatalog(catalog);
   restoreLegacyLocalProgress();
   return state.data;
@@ -2310,8 +2310,10 @@ function initPaperPreview() {
 }
 
 async function init() {
+  // Only public bytes may overlap authentication. Adoption reads scoped storage later.
+  const catalog = fetchCatalog().catch(() => null);
   initPaperPreview();
-  const {openWorkspace} = await import('./practice-history.js?v=20261227-newtab');
+  const {openWorkspace} = await import('./practice-history.js?v=20261227-batch');
   workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:refreshAfterRead});
   if (!workspace) return;
   state.identityAuthenticated = workspace.signed;
@@ -2325,26 +2327,31 @@ async function init() {
   loadLocalProgress();
 
   try {
-    await loadContent();
+    await loadContent(catalog);
   } catch (err) {
     $("#catalog-tree").innerHTML = `<p class="catalog-empty" style="color:var(--danger)">题目数据加载失败：${escapeHtml(err.message)}</p>`;
     return;
   }
   if (!currentPage()) return;
 
-  // 挂载 user-center 浮窗
-  try { getIdentity()?.mount?.({ siteKey: SITE_KEY }); } catch (_) {}
-
-  // 拉远端进度（如果已登录）
-  await hydrateProgressFromServer();
-  if (!currentPage()) return;
-  await workspace.load();
+  // site-auth.js creates the widget itself. Registering the key must not start
+  // a second session refresh or another automatic replay.
+  try { getIdentity()?.ensureWidget?.({ siteKey: SITE_KEY }); } catch (_) {}
+  if (!await workspace.whenActive()) return;
+  const saved = readLastPosition();
+  let initial = await workspace.loadInitial(!saved?.recordId);
+  if (workspace.signed && !initial && await workspace.whenActive()) {
+    // Suspended or superseded: read again only after the fresh foreground check.
+    initial = await workspace.loadInitial(!saved?.recordId);
+  }
+  if (!await workspace.whenActive()) return;
+  await hydrateProgressFromServer(initial?.progress ?? null);
   if (!currentPage()) return;
   initCatalog();
 
   // 尝试恢复上次位置
   restoring = true;
-  await restoreLastPosition();
+  await restoreLastPosition(saved, initial?.events);
   if (!currentPage()) return;
   if (!state.currentRecord) {
     const availableYears = [...new Set(state.data.map((rec) => Number(rec.year)))]
@@ -2385,12 +2392,12 @@ function restoreLegacyLocalProgress() {
   } catch (_) {}
 }
 
-async function hydrateProgressFromServer() {
+async function hydrateProgressFromServer(snapshot) {
   const id = getAuthedIdentity();
   if (!id?.api) return;
   try {
     const path = `/api/progress?site=${encodeURIComponent(SITE_KEY)}`;
-    const res = workspace ? await workspace.read(path) : await id.api(path);
+    const res = snapshot !== undefined ? snapshot : workspace ? await workspace.read(path) : await id.api(path);
     if (!Array.isArray(res?.items)) return;
     const aliases = new Map();
     const legacyCounts = new Map();
@@ -2419,11 +2426,13 @@ async function hydrateProgressFromServer() {
   } catch (_) {}
 }
 
-async function restoreLastPosition() {
+function readLastPosition() {
+  try { return JSON.parse(localStorage.getItem(storageName("gk_last_position")) || "null"); } catch (_) { return null; }
+}
+
+async function restoreLastPosition(saved = readLastPosition(), events) {
   // 用户已经手动选择了题目就别覆盖
   if (state.currentRecord) return;
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(storageName("gk_last_position")) || "null"); } catch (_) {}
   const restorePayload = async (payload) => {
     if (!payload?.recordId) return false;
     const examMatch = String(payload.recordId).match(/^exam-(\d+)$/);
@@ -2440,7 +2449,8 @@ async function restoreLastPosition() {
   const id = getAuthedIdentity();
   if (id?.api) {
     try {
-      const res = await workspace.read('/api/data-records?site=gk&kind=event&limit=200');
+      // A malformed local position can still fall back to an independently checked read.
+      const res = events !== undefined ? events : saved?.recordId ? await workspace.read('/api/data-records?site=gk&kind=event&limit=200') : null;
       if (state.currentRecord) return;
       const item = res?.records?.find(row=>row.siteKey==="gk" && row.recordKey==="gk-last-position");
       const payload = item?.payload || {};

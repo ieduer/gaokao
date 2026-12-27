@@ -172,6 +172,12 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   const message = notice.querySelector?.('[role="status"]') || notice;
   const preview = notice.querySelector?.('details');
   const sync = document.getElementById('learning-record-notice');
+  // The opening sequence waits for its own foreground check after suspension.
+  let resumeOpening;
+  const whenActive = () => {
+    if (!same() || !checking) return Promise.resolve(!closed);
+    return new Promise(resolve => { resumeOpening = resolve; });
+  };
   let reopenDialog;
   const cover = value => {
     // A modal makes everything outside it inert, including the reconnect button.
@@ -197,6 +203,8 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   const stop = () => {
     if (closed) return;
     closed = true;
+    resumeOpening?.(false);
+    resumeOpening = null;
     if (preview) preview.hidden = true;
     generation++;
     const wake = retry;
@@ -296,6 +304,8 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   function reveal() {
     retry = null;
     checking = false;
+    resumeOpening?.(true);
+    resumeOpening = null;
     if (preview) {
       preview.hidden = true;
       notice.scrollTop = 0;
@@ -456,29 +466,82 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     }
     return null;
   };
-  async function load() {
-    if (!signed || history.loading || !same()) return;
-    history.loading = true;
-    if (history.after===0) {
-      const res = await read('/api/data-records?site=gk&kind=conversation&limit=200');
-      history.archives = Array.isArray(res?.records) ? res.records : [];
-      if (!res?.records || history.archives.length===200) history.partial = true;
+  // Only the initial, read-only snapshot is batched. Nothing reaches history,
+  // storage or the page until every response is followed by a fresh owner check.
+  const archivesPath = '/api/data-records?site=gk&kind=conversation&limit=200';
+  const operationsPath = cursor => '/api/learning-operations?siteKey=gk&limit=100&after=' + cursor;
+  function applyArchives(res) {
+    history.archives = Array.isArray(res?.records) ? res.records : [];
+    if (!Array.isArray(res?.records) || history.archives.length===200) history.partial = true;
+  }
+  function applyPage(res) {
+    if (!Array.isArray(res?.items)) { history.partial = true; return false; }
+    for (const item of res.items) {
+      const op = item?.operation;
+      if (item.siteKey==='gk' && op?.scope===scope && ['answer.submit','question.submit','ai.request','assistant.reply','answer.save','draft.edit'].includes(op.action)) history.operations.push(op);
     }
-    for (let page=0; page<4 && history.after!==null; page++) {
-      const res = await read('/api/learning-operations?siteKey=gk&limit=100&after='+history.after);
-      if (!Array.isArray(res?.items)) { history.partial=true; break; }
-      for (const item of res.items) {
-        const op = item?.operation;
-        if (item.siteKey==='gk' && op?.scope===scope && ['answer.submit','question.submit','ai.request','assistant.reply','answer.save','draft.edit'].includes(op.action)) history.operations.push(op);
-      }
-      if (res.nextCursor!==null && !(Number.isSafeInteger(res.nextCursor) && res.nextCursor>history.after)) { history.partial=true; break; }
-      history.after = res.nextCursor;
+    if (res.nextCursor!==null && !(Number.isSafeInteger(res.nextCursor) && res.nextCursor>history.after)) {
+      history.partial = true;
+      return false;
     }
-    history.loading=false;
-    if (same()) {
+    history.after = res.nextCursor;
+    return true;
+  }
+  function finishRead() {
+    history.loading = false;
+    if (same() && !checking) {
       drafts.reconcile(history.operations,scope);
       refresh();
     }
+  }
+  async function loadInitial(needPosition) {
+    if (!signed || history.loading || checking || !same()) return null;
+    const n = generation;
+    const valid = () => n===generation && same() && !checking;
+    history.loading = true;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller && setTimeout(()=>controller.abort(), 8000);
+    const request = async path => {
+      try { return await window.BdfzIdentity.api(path, {signal:controller?.signal}); }
+      catch (error) {
+        if ([401,403].includes(error?.status)) { stop(); controller?.abort(); }
+        return null;
+      }
+    };
+    try {
+      const other = Promise.all([
+        request('/api/progress?site=gk'), request(archivesPath),
+        needPosition ? request('/api/data-records?site=gk&kind=event&limit=200') : undefined,
+      ]);
+      // Only cursors depend on the preceding page. Stage up to the same four pages.
+      const ops = [];
+      let after = 0;
+      while (ops.length < 4 && valid()) {
+        const page = await request(operationsPath(after));
+        ops.push(page);
+        if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.nextCursor) || page.nextCursor<=after) break;
+        after = page.nextCursor;
+      }
+      const [progress, archives, events] = await other;
+      if (!valid() || !await confirm() || !valid()) { history.partial = true; return null; }
+      applyArchives(archives);
+      for (const page of ops) if (!applyPage(page)) break;
+      if (!progress?.items || (needPosition && !events?.records)) history.partial = true;
+      return {progress, events};
+    } finally {
+      if (controller) clearTimeout(timer);
+      finishRead();
+    }
+  }
+  async function load() {
+    if (!signed || history.loading || !same()) return;
+    history.loading = true;
+    try {
+      if (history.after===0) applyArchives(await read(archivesPath));
+      for (let page=0; page<4 && history.after!==null && same(); page++) {
+        if (!applyPage(await read(operationsPath(history.after)))) break;
+      }
+    } finally { finishRead(); }
   }
   let backup;
   try { backup = window.sessionStorage; } catch {}
@@ -529,5 +592,5 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     box.hidden = false;
   }
   const conversation = (key, local) => same() ? chatFor(key, scope, history.archives, local) : [];
-  return {signed,scope,prefix,same,confirm,read,load,show,history,drafts,conversation,active:()=>same()&&!checking};
+  return {signed,scope,prefix,same,confirm,read,whenActive,loadInitial,load,show,history,drafts,conversation,active:()=>same()&&!checking};
 }
