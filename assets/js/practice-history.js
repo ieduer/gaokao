@@ -165,9 +165,12 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   recorder?.manageLifecycle?.();
   const markerKey = 'gk:active-workspace';
   let closed = false, generation = 0, checking = true, owner, scope, markerValue;
-  let storage, retry, inFlight;
+  let storage, retry, inFlight, siblingMarker;
+  let autoRetry = true, retryable = true;
   try { storage = window.localStorage; } catch {}
   const notice = document.getElementById('practice-notice');
+  const message = notice.querySelector?.('[role="status"]') || notice;
+  const preview = notice.querySelector?.('details');
   const sync = document.getElementById('learning-record-notice');
   let reopenDialog;
   const cover = value => {
@@ -194,6 +197,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   const stop = () => {
     if (closed) return;
     closed = true;
+    if (preview) preview.hidden = true;
     generation++;
     const wake = retry;
     retry = null;
@@ -201,11 +205,11 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     recorder?.invalidate();
     invalidate();
     notice.hidden = false;
-    notice.textContent = '登录状态有变，当前内容已隐藏。';
+    message.textContent = '登录状态有变，当前内容已隐藏。';
     const link = document.createElement('a');
     link.href = location.href;
     link.textContent = '重新打开练习';
-    notice.append(link);
+    message.append(link);
     if (markerValue===undefined) wake?.();
   };
   const pause = action => {
@@ -214,22 +218,27 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     cover(true);
     retry = action;
     notice.hidden = false;
-    notice.textContent = markerValue===undefined
-      ? '暂时无法确认登录状态，请检查网络后重试。'
-      : '暂时无法确认登录状态，练习已保留。请检查网络后重试。';
+    if (markerValue===undefined) {
+      message.textContent = autoRetry && retryable && window.navigator?.onLine!==false
+        ? '连接中断，正在自动重试…'
+        : '暂时连不上练习，请保留原页面。';
+      if (preview) preview.hidden = false;
+    } else {
+      message.textContent = '暂时无法确认登录状态，练习已保留。请检查网络后重试。';
+    }
     const button = document.createElement('button');
     button.id = 'practice-retry';
     button.type = 'button';
     button.className = 'secondary-btn';
     button.textContent = '重新连接';
     button.onclick = reconnect;
-    notice.append(button);
+    message.append(button);
   };
   function reconnect() {
     if (!retry || closed || document.hidden) return;
     const action = retry;
     retry = null;
-    notice.textContent = '正在确认登录状态…';
+    message.textContent = '正在确认登录状态…';
     action();
   }
   cover(true);
@@ -238,10 +247,19 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     stop();
   });
   window.addEventListener('storage', e => {
-    if (e.key === null || (e.key === markerKey && e.newValue !== markerValue)) stop();
+    if (e.key === null) return stop();
+    if (e.key !== markerKey || e.newValue === markerValue) return;
+    // Another tab may finish the very same startup first. Defer only a
+    // well-formed workspace marker, never a removal or a revocation nonce.
+    if (markerValue===undefined && (e.newValue==='guest' || /^[a-f0-9]{64}$/.test(e.newValue))
+        && (!siblingMarker || siblingMarker===e.newValue)) {
+      siblingMarker = e.newValue;
+      return;
+    }
+    stop();
   });
   window.addEventListener('online', () => {
-    if (retry) reconnect();
+    if (retry && (markerValue!==undefined || (autoRetry && retryable))) reconnect();
     else if (markerValue!==undefined) resume();
   });
 
@@ -252,17 +270,19 @@ export async function openWorkspace({ready, invalidate, refresh}) {
       return await Promise.race([read(), new Promise(resolve => { timer = setTimeout(()=>resolve(null), ms); })]);
     } catch (err) {
       if ([401,403].includes(err?.status) || err?.code==='LEARNING_LOGIN_REQUIRED') stop();
+      if (err?.retryAfterSeconds || (err?.status && err.status<500)) retryable = false;
       return null;
     } finally { clearTimeout(timer); }
   };
   const session = async () => {
-    const s = await bounded(()=>window.BdfzIdentity?.getSession?.(), 6000);
+    const s = await bounded(()=>window.BdfzIdentity?.getSession?.(), markerValue===undefined ? 12000 : 6000);
     return s?.authenticated ? s.user?.slug || null : s?.authenticated === false ? '' : null;
   };
   // Give an already running preparation time to finish. Never fall back to an
   // anonymous workspace (or broadcast a guest marker) on an inconclusive read.
   const readScope = () => bounded(async () => {
     if (recorder?.scope) return recorder.scope;
+    if (recorder?.prepareWorkspace) return (await recorder.prepareWorkspace())?.scope || null;
     if (!recorder?.prepare) return ready();
     return (await recorder.prepare())?.scope || null;
   }, 20000);
@@ -276,9 +296,15 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   function reveal() {
     retry = null;
     checking = false;
+    if (preview) {
+      preview.hidden = true;
+      notice.scrollTop = 0;
+    }
     notice.hidden = signed;
-    notice.textContent = signed ? '' : '身份未确认。仅在本页暂存，登录后请重新打开练习。';
+    message.textContent = signed ? '' : '身份未确认。仅在本页暂存，登录后请重新打开练习。';
     cover(false);
+    // Neither a busy IndexedDB inbox nor a failed sync is a login failure.
+    if (signed && recorder?.prepareWorkspace) void recorder.resume().catch(()=>{});
   }
 
   // Resolve the initial owner twice around recorder creation, before reading
@@ -291,30 +317,60 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     owner = first;
     const initial = owner ? await readScope() : null;
     if (closed || (owner && !initial)) return false;
+    if (scope && scope!==initial) { stop(); return false; }
+    scope = initial;
     const second = await session();
     if (closed || second===null) return false;
     if (second!==owner || (owner && recorder?.scope!==initial)) { stop(); return false; }
-    scope = initial;
     return true;
   }
   notice.hidden = false;
-  notice.textContent = '正在确认登录状态…';
-  while (!await start()) {
+  while (!closed) {
+    retryable = true;
+    message.textContent = '正在打开练习…';
+    // A slow response is still useful. Offer public papers without opening
+    // the private workspace or writing any guest marker.
+    const slow = setTimeout(()=>{
+      if (closed) return;
+      message.textContent = '仍在确认登录状态，请保留原页面。';
+      if (preview) preview.hidden = false;
+    }, 2500);
+    const ok = await start();
+    clearTimeout(slow);
     if (closed) return null;
+    if (ok) break;
     if (!window.BdfzIdentity || !recorder) {
-      notice.hidden = false;
-      notice.textContent = '登录服务暂时无法加载，请检查网络。';
+      message.textContent = '登录服务暂时无法加载。';
+      if (preview) preview.hidden = false;
       const link = document.createElement('a');
       link.href = location.href;
       link.textContent = '重新加载';
-      notice.append(link);
+      message.append(link);
       return null;
     }
-    await new Promise(resolve=>pause(resolve));
-    // A deadline does not cancel a stuck recorder promise. Retire it before
-    // the next user-driven attempt, never after a confirmed account change.
-    if (!closed && owner && !recorder.scope) recorder.invalidate();
+    // One automatic retry per new page. Online, foreground and the button
+    // share a single wake-up. A rejection or logout cannot be retried here.
+    await new Promise(resolve=>{
+      let timer;
+      const wake = () => {
+        clearTimeout(timer);
+        window.removeEventListener('focus', foreground);
+        document.removeEventListener?.('visibilitychange', foreground);
+        autoRetry = false;
+        resolve();
+      };
+      const foreground = () => { if (window.navigator?.onLine!==false) reconnect(); };
+      pause(wake);
+      if (autoRetry && retryable) {
+        window.addEventListener('focus', foreground);
+        document.addEventListener('visibilitychange', foreground);
+        timer = setTimeout(foreground, 800);
+      }
+    });
+    if (!closed && owner) recorder.invalidate();
   }
+  if (closed) return null;
+  if (siblingMarker && siblingMarker!==(scope || 'guest')) { stop(); return null; }
   signed = !!(owner && scope);
   let guest = crypto.randomUUID();
   try {
@@ -366,7 +422,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     const n = generation;
     retry = null;
     notice.hidden = false;
-    notice.textContent = '正在确认登录状态…';
+    message.textContent = '正在确认登录状态…';
     if (signed) recorder.invalidate();
     else if (recorder?.scope) { stop(); return; }
     // A slow check may still succeed. Offer a retry without destroying its result.

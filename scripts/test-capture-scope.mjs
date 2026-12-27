@@ -81,3 +81,19 @@ test('record recovery is inline, quiet on success and single-flight on retry',as
   emit({status:'saved'});assert(notice.hidden&&retry.hidden&&!message.textContent);
   emit({status:'needs_attention'});logout();assert(notice.hidden&&retry.hidden&&!message.textContent);
 });
+
+test('verified workspace preparation waits for context, never local queue recovery',async()=>{
+  const p=page(),gate=Promise.withResolvers(),states=[];
+  let reads=0;
+  const s=p.root.BdfzLearningRecordsFactory.createService({list:()=>{reads++;return gate.promise;}});
+  s.onState(event=>states.push(event.status));
+  const r=await s.prepareWorkspace();
+  assert.equal(r.scope,'owner-553');assert.equal(reads,0);
+  const sync=s.resume();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reads,1);assert.equal(s.scope,'owner-553');
+  gate.reject(new Error('storage failed'));
+  await assert.rejects(sync,/storage failed/);
+  assert.equal(s.scope,'owner-553');
+  assert.ok(states.includes('needs_attention'));
+});

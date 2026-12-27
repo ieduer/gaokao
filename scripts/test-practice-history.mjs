@@ -122,11 +122,13 @@ function workspaceFixture() {
     open:false,close(){this.open=false;},showModal(){this.open=true;},
   };
   const document = {
-    hidden:false, addEventListener:events.addEventListener.bind(events),
+    hidden:false, addEventListener:events.addEventListener.bind(events), removeEventListener:events.removeEventListener.bind(events),
     getElementById:id=>id==='practice-notice'?notice:sync, createElement:node,
     querySelectorAll:()=>[main], querySelector:()=>modal.open?modal:null,
   };
   const f = {owner:'a',scope:'one',calls:0,cleared:0,main,modal,notice,sync,values,
+    document, timers, network:events.navigator={onLine:true},
+    marker:value=>events.dispatchEvent(Object.assign(new Event('storage'),{key:'gk:active-workspace',newValue:value})),
     fire:name=>events.dispatchEvent(new Event(name)),
     expire:ms=>{const fn=[...timers].find(([,n])=>n===ms)?.[0];assert.ok(fn);fn();}};
   const recorder = {
@@ -137,6 +139,7 @@ function workspaceFixture() {
   events.BdfzIdentity={
     async getSession(){
       f.calls++;
+      await f.onSession?.(f.calls);
       if (f.failure) throw f.failure;
       return f.owner ? {authenticated:true,user:{slug:f.owner}} : {authenticated:false};
     },
@@ -210,4 +213,74 @@ test('guest network errors can recover without attaching the guest draft to a lo
   assert.equal(await w.confirm(),false);assert.ok(f.main.inert);
   f.failure=null;f.fire('online');await settle();assert.ok(w.active() && !w.signed);
   f.owner='b';f.fire('focus');await settle();assert.equal(f.cleared,1);
+});
+
+test('a new tab accepts a slow first session without a click or a guest broadcast',async()=>{
+  const f=workspaceFixture(),gate=Promise.withResolvers();
+  f.onSession=n=>n===1?gate.promise:null;
+  const boot=f.start();await settle();f.expire(2500);
+  assert.ok(f.main.inert && !f.values.size && !f.cleared);
+  assert.ok(![...f.timers.values()].includes(6000));
+  gate.resolve();
+  assert.ok((await boot).active());
+  assert.equal(f.calls,2);
+});
+test('only one automatic new-tab recovery, shared with foreground and online',async()=>{
+  for(const signal of ['timer','focus','visibilitychange','online']){
+    const f=workspaceFixture();
+    f.failure=new TypeError('temporarily offline');
+    const boot=f.start();await settle();
+    if(signal==='timer')f.expire(800);else f.fire(signal);
+    f.fire('focus');f.fire('online');await settle();
+    f.fire('visibilitychange');f.fire('online');await settle();
+    assert.equal(f.calls,2);
+    assert.ok(!f.values.size && f.main.inert && !f.timers.size);
+    f.failure=null;f.notice.child.onclick();
+    assert.ok((await boot).signed);
+    assert.equal(f.calls,4);
+  }
+});
+test('a fresh check can recover from a lost final session without adopting another scope',async()=>{
+  for(const change of [null,{owner:'b'},{scope:'two'}]){
+    const f=workspaceFixture();
+    f.onSession=n=>{if(n===2)throw new TypeError('lost second lookup');};
+    const boot=f.start();await settle();
+    assert.ok(!f.values.size && f.main.inert);
+    Object.assign(f,change);f.expire(800);
+    const w=await boot;
+    if(change)assert.ok(!w && f.cleared && !f.values.size);
+    else assert.ok(w.signed && w.active());
+  }
+});
+test('denials, logout, throttling and explicit retry delays never trigger an automatic replay',async()=>{
+  for(const failure of [{status:401},{status:403},{status:429},{status:503,retryAfterSeconds:30}]){
+    const f=workspaceFixture();f.failure=failure;
+    const boot=f.start();await settle();
+    f.fire('online');f.fire('focus');await settle();
+    assert.equal(f.calls,1);assert.ok(!f.timers.size && !f.values.size);
+    if(!f.cleared)f.fire('bdfz:session-invalidated');
+    assert.equal(await boot,null);
+  }
+  const f=workspaceFixture();f.failure=new TypeError('offline');
+  const boot=f.start();await settle();f.fire('bdfz:session-invalidated');
+  assert.equal(await boot,null);assert.ok(!f.timers.size && f.cleared===1);
+});
+test('simultaneous startup accepts only a matching sibling and never overwrites revocation',async()=>{
+  for(const marker of ['a'.repeat(64),'b'.repeat(64),'guest',null,crypto.randomUUID()]){
+    const f=workspaceFixture(),gate=Promise.withResolvers();
+    f.scope='a'.repeat(64);f.delay=gate.promise;
+    const boot=f.start();await settle();
+    f.marker(marker);gate.resolve();
+    const w=await boot;
+    if(marker===f.scope)assert.ok(w.active() && !f.cleared);
+    else assert.ok(!w && f.cleared===1 && !f.values.size);
+  }
+});
+
+test('do not spend the automatic new-tab attempt while the browser is offline',async()=>{
+  const f=workspaceFixture();f.network.onLine=false;f.failure=new TypeError('offline');
+  const boot=f.start();await settle();f.expire(800);f.fire('focus');await settle();
+  assert.equal(f.calls,1);assert.ok(!f.values.size);
+  f.failure=null;f.network.onLine=true;f.fire('online');
+  assert.ok((await boot).active());
 });

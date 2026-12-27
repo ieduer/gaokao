@@ -16,8 +16,8 @@
   <link rel="apple-touch-icon" href="https://img.bdfz.net/20250503004.webp" />
   <link rel="preconnect" href="https://mx.bdfz.net" crossorigin>
   <link rel="stylesheet" media="print" onload="this.onload=null;this.media='all'" href="https://mx.bdfz.net/fonts/huwen/v1/HuWenMingChao.4eeeeaf657.css" crossorigin>
-  <link rel="modulepreload" href="assets/js/practice-history.js?v=20261227-reconnect" />
-  <link rel="stylesheet" href="assets/css/style.css?v=20261227-reconnect" />
+  <link rel="modulepreload" href="assets/js/practice-history.js?v=20261227-newtab" />
+  <link rel="stylesheet" href="assets/css/style.css?v=20261227-newtab" />
 
   <script type="text/javascript">
     (function (c, l, a, r, i, t, y) {
@@ -73,7 +73,14 @@
     <span id="learning-record-status" role="status" aria-live="polite"></span>
     <button type="button" class="secondary-btn" id="learning-record-retry" aria-label="重试保存学习记录" hidden>重试</button>
   </div>
-  <p id="practice-notice" role="status" hidden></p>
+  <div id="practice-notice" hidden>
+    <div role="status"></div>
+    <details id="paper-preview" hidden>
+      <summary>先看真题（只读）</summary>
+      <label>北京语文 <select aria-label="试卷年份" hidden></select></label>
+      <article aria-label="真题预览"></article>
+    </details>
+  </div>
   <main id="main" class="layout" inert>
     <section id="reader" class="reader-pane" aria-label="题目与材料">
       <header id="reader-toolbar" class="reader-toolbar" hidden>
@@ -215,8 +222,8 @@
   </footer>
 
   <script defer src="https://my.bdfz.net/site-auth.js" data-site-key="gk"></script>
-  <script defer src="assets/js/learning-records.js?v=20261227-reconnect" data-site-key="gk"></script>
-  <script type="module" src="assets/js/app.js?v=20261227-reconnect" defer></script>
+  <script defer src="assets/js/learning-records.js?v=20261227-newtab" data-site-key="gk"></script>
+  <script type="module" src="assets/js/app.js?v=20261227-newtab" defer></script>
   <script type="module" src="assets/js/print-papers.js?v=20261125-print"></script>
 </body>
 

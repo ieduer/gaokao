@@ -814,7 +814,7 @@ function renderRecord(rec) {
   selectQuestion(lastQ || firstQ, { skipScroll: true });
 }
 
-function renderPassageBody(passage, rec, annos) {
+function renderPassageBody(passage, rec, annos, {readOnly=false}={}) {
   if (rec.materials?.length) {
     for (const m of rec.materials) {
       const block = document.createElement("section");
@@ -823,7 +823,7 @@ function renderPassageBody(passage, rec, annos) {
       block.innerHTML = `
         <header class="material-label">
           <span>${escapeHtml(m.label)}</span>
-          <button class="ghost-btn small" type="button" data-action="copy-material" data-material="${m.key}">复制</button>
+          ${readOnly ? "" : `<button class="ghost-btn small" type="button" data-action="copy-material" data-material="${m.key}">复制</button>`}
         </header>
         <div class="material-text" data-material="${m.key}">${renderMaterialWithAnnotations(m.text, m.key, annos, state.currentQIndex)}</div>
       `;
@@ -2261,8 +2261,57 @@ function initCustomDialog() {
   });
 }
 
+// Only the public, hash-checked paper is available while sign-in is pending.
+// Do not initialize a guest workspace, restore drafts or record this preview.
+function initPaperPreview() {
+  const panel = $("#paper-preview");
+  if (!panel) return;
+  const select = $("select", panel), paper = $("article", panel);
+  let catalog;
+  async function show() {
+    if (!panel.open || panel.hidden || select.disabled) return;
+    select.disabled = true;
+    paper.textContent = "正在加载真题…";
+    try {
+      if (!catalog) {
+        catalog = await fetchCatalog();
+        for (const {year} of catalog.parts.filter(p=>p.year!==9999).sort((a,b)=>b.year-a.year)) {
+          select.add(new Option(year+" 年", String(year)));
+        }
+        select.hidden = false;
+      }
+      const part = catalog.parts.find(p=>p.year===Number(select.value));
+      const bytes = await fetchPart(part);
+      if (panel.hidden) return;
+      const page = document.createDocumentFragment();
+      for (const rec of JSON.parse(new TextDecoder().decode(bytes)).map(applyReviewedSource)) {
+        const questions = rec.questions?.filter(q=>!q.sourceIdentity);
+        if (!questions?.length) continue;
+        const heading = document.createElement("h3");
+        heading.textContent = rec.topic || rec.typeLabel;
+        page.append(heading);
+        if (rec.materials?.length) renderPassageBody(page, rec, rec.annotations || [], {readOnly:true});
+        for (const question of questions) {
+          const body = document.createElement("div");
+          body.className = "active-question-body";
+          body.innerHTML = renderQuestionBody(rec, question);
+          page.append(body);
+        }
+      }
+      paper.replaceChildren(page);
+    } catch {
+      paper.textContent = "真题加载失败，请检查网络后收起并重新展开。";
+    } finally {
+      select.disabled = false;
+    }
+  }
+  select.addEventListener("change", show);
+  panel.addEventListener("toggle", show);
+}
+
 async function init() {
-  const {openWorkspace} = await import('./practice-history.js?v=20261227-reconnect');
+  initPaperPreview();
+  const {openWorkspace} = await import('./practice-history.js?v=20261227-newtab');
   workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:refreshAfterRead});
   if (!workspace) return;
   state.identityAuthenticated = workspace.signed;

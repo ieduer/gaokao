@@ -52,21 +52,29 @@
       })().catch(error=>{notify({status:'needs_attention',code:error.code||'LEARNING_RECORDING_UNAVAILABLE'});throw error;}).finally(()=>{draining=null;});
       return draining;
     }
-    async function prepare(){
+    // openWorkspace checks the owner before and after the authenticated
+    // context request. Standalone callers still need their own session check.
+    // The workspace starts the two queues via resume() only after verification.
+    async function connect(workspace){
       if(!ready){const epoch=generation;
         ready=(async()=>{
           const identity=root.BdfzIdentity;
           if(!identity?.createLearningRecorder)throw failure('LEARNING_RECORDER_NOT_READY');
-          const session=await identity.getSession();
-          if(!session?.authenticated)throw failure(session?.authenticated===false?'LEARNING_LOGIN_REQUIRED':'LEARNING_SESSION_UNAVAILABLE');
+          if(!workspace){
+            const session=await identity.getSession();
+            if(!session?.authenticated)throw failure(session?.authenticated===false?'LEARNING_LOGIN_REQUIRED':'LEARNING_SESSION_UNAVAILABLE');
+          }
           const r=await identity.createLearningRecorder({siteKey,onState:notify});
           if(epoch!==generation){r.close();throw failure('LEARNING_IDENTITY_CHANGED');}
           recorder=r;
-          await drain(r);void r.flush().catch(()=>{});return r;
+          if(!workspace){await drain(r);void r.flush().catch(()=>{});}
+          return r;
         })().catch(error=>{if(epoch===generation){ready=null;notify({status:'needs_attention',code:error.code||'LEARNING_RECORDING_UNAVAILABLE'});}throw error;});
       }
       return ready;
     }
+    const prepare=()=>connect(false);
+    const prepareWorkspace=()=>connect(true);
     function build(action,content,context={},options={}){
       const operation={operationId:options.operationId||id(),sessionKey:context.sessionKey,resourceKey:context.resourceKey||`chapter:${context.chapterId}`,resourceVersion:context.resourceVersion||context.manifestVersion||'source-version-unavailable',action,actor:options.actor||'student',status:options.status||'observed',occurredAt:options.occurredAt||new Date().toISOString(),parentOperationId:options.parentOperationId||'',revisesOperationId:options.revisesOperationId||'',content,context:{chapterTitle:context.chapterTitle||'',chapterId:String(context.chapterId||''),interactionType:context.interactionType||'',contentOrigin:options.contentOrigin||'student',sourceVersion:'learning-capture-v1',sourceContext:context.sourceContext||{}},assessment:options.assessment||{}};
       bindings.set(operation,Object.prototype.hasOwnProperty.call(context,'captureScope')?context.captureScope:recorder?.scope||null);
@@ -85,7 +93,7 @@
     function invalidate(){generation++;recorder?.close();recorder=null;ready=null;}
     // Lifecycle recovery must drain both durable queues without resetting the retry budget.
     async function resume(){const r=await prepare();await drain(r);return r.flush();}
-    return {id,build,record,prepare,resume,get scope(){return recorder?.scope||null;},pending:()=>inbox.list(),onState:fn=>{states.add(fn);return()=>states.delete(fn);},retry:async()=>{const r=await prepare();await drain(r);return r.retry();},invalidate,close:invalidate};
+    return {id,build,record,prepare,prepareWorkspace,resume,get scope(){return recorder?.scope||null;},pending:()=>inbox.list(),onState:fn=>{states.add(fn);return()=>states.delete(fn);},retry:async()=>{const r=await prepare();await drain(r);return r.retry();},invalidate,close:invalidate};
   }
   root.BdfzLearningRecordsFactory={createService,createInbox};
   root.BdfzLearningRecords=createService();
