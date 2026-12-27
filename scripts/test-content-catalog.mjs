@@ -23,7 +23,7 @@ const appSource=readFileSync(new URL('../assets/js/app.js',import.meta.url),'utf
 const IMPORTS=["import { mountQuestionParts, questionParts } from './question-parts.js?v=20261028-question-blanks';","import { renderQuestionBlanks } from './question-blanks.js';","import { answerVersionSpecs, versionsForQuestion, reviewForQuestion } from './answer-versions.js';"];
 const historySource=readFileSync(new URL('../assets/js/practice-history.js',import.meta.url),'utf8');
 const app=IMPORTS.reduce((source,line)=>source.replace(line,''),appSource)
-  .replace("import('./practice-history.js?v=20261227-batch')",'window.historyModule');
+  .replace("import('./practice-history.js?v=20261227-center')",'window.historyModule');
 const HTML='<!doctype html><html lang="zh-CN"><title>AI 高考</title></html>';
 
 // A deployment's static files; a path it does not have answers with the site HTML, as Pages does.
@@ -68,6 +68,24 @@ test('tampered parts, catalog order, summaries or version fail closed',()=>{
   ]){
     const files=new Map(filesA);mutate(files);
     assert.throws(()=>verifyContentCatalog(files));
+  }
+});
+
+test('only public default bytes may overlap sign-in and are reused by the verified selection',async()=>{
+  const p=page();
+  await p.run('window.catalog=fetchCatalog().then(c=>{warmDefaultPaper(c);return c})');
+  assert.equal(p.run('state.data.length'),0);
+  assert.equal(p.run('contentStore.catalog'),null);
+  assert.deepEqual(p.fetches.map(f=>f.url),['data/catalog.json',partOf(catalogA,2026).path]);
+  await p.run('loadContent(window.catalog)');
+  await p.run('selectRecord(state.data[0].id)');
+  assert.equal(p.run('state.currentRecord.id'),'2026-feilian');
+  assert.deepEqual(p.fetches.map(f=>f.url),['data/catalog.json',partOf(catalogA,2026).path]);
+  for(const settings of [{saveData:true},{effectiveType:'slow-2g'}]){
+    const q=page();
+    q.run('window.navigator={connection:'+JSON.stringify(settings)+'}');
+    await q.run('fetchCatalog().then(warmDefaultPaper)');
+    assert.equal(q.fetches.length,1);
   }
 });
 

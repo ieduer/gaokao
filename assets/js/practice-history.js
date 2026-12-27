@@ -166,6 +166,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   const markerKey = 'gk:active-workspace';
   let closed = false, generation = 0, checking = true, owner, scope, markerValue;
   let storage, retry, inFlight, siblingMarker;
+  let opening, triedStartup = false;
   let autoRetry = true, retryable = true;
   try { storage = window.localStorage; } catch {}
   const notice = document.getElementById('practice-notice');
@@ -203,6 +204,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   const stop = () => {
     if (closed) return;
     closed = true;
+    opening = null;
     resumeOpening?.(false);
     resumeOpening = null;
     if (preview) preview.hidden = true;
@@ -282,15 +284,13 @@ export async function openWorkspace({ready, invalidate, refresh}) {
       return null;
     } finally { clearTimeout(timer); }
   };
-  const session = async () => {
-    const s = await bounded(()=>window.BdfzIdentity?.getSession?.(), markerValue===undefined ? 12000 : 6000);
-    return s?.authenticated ? s.user?.slug || null : s?.authenticated === false ? '' : null;
-  };
+  const sessionOwner = s => s?.authenticated === true ? s.user?.slug || null : s?.authenticated === false ? '' : null;
+  const session = async () => sessionOwner(await bounded(()=>window.BdfzIdentity?.getSession?.(), markerValue===undefined ? 12000 : 6000));
   // Give an already running preparation time to finish. Never fall back to an
   // anonymous workspace (or broadcast a guest marker) on an inconclusive read.
-  const readScope = () => bounded(async () => {
-    if (recorder?.scope) return recorder.scope;
-    if (recorder?.prepareWorkspace) return (await recorder.prepareWorkspace())?.scope || null;
+  const readScope = startup => bounded(async () => {
+    if (!startup && recorder?.scope) return recorder.scope;
+    if (recorder?.prepareWorkspace) return (await recorder.prepareWorkspace(startup))?.scope || null;
     if (!recorder?.prepare) return ready();
     return (await recorder.prepare())?.scope || null;
   }, 20000);
@@ -298,6 +298,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     if (closed) return false;
     try { if (storage && storage.getItem(markerKey)!==markerValue) stop(); } catch {}
     if (recorder?.scope && recorder.scope!==scope) stop();
+    if (opening && (!opening.current() || recorder?.scope!==scope)) stop();
     return !closed;
   };
   let signed = false;
@@ -317,18 +318,33 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     if (signed && recorder?.prepareWorkspace) void recorder.resume().catch(()=>{});
   }
 
-  // Resolve the initial owner twice around recorder creation, before reading
-  // any scoped drafts. A retry continues this initialization exactly once.
+  // One server session binds the opening records and the recorder context.
+  // A legacy SDK/server or a retry still verifies around the context request.
   async function start() {
     if (closed) return false;
-    const first = await session();
+    let startup;
+    if (!triedStartup && recorder?.prepareWorkspace && window.BdfzIdentity?.takePracticeStartup) {
+      triedStartup = true;
+      // Distinguish unsupported (resolved null) from timeout / network failure.
+      const result = await bounded(async()=>({snapshot:await window.BdfzIdentity.takePracticeStartup('gk')}),12000);
+      if (!result || closed) return false;
+      startup = result.snapshot;
+      if (startup && !startup.current()) return false;
+    }
+    const first = startup ? sessionOwner(startup.session) : await session();
     if (closed || first===null) return false;
     if (owner!==undefined && owner!==first) { stop(); return false; }
     owner = first;
-    const initial = owner ? await readScope() : null;
+    const initial = owner ? await readScope(startup) : null;
     if (closed || (owner && !initial)) return false;
     if (scope && scope!==initial) { stop(); return false; }
     scope = initial;
+    if (startup) {
+      if (!startup.current()) return false;
+      if (owner && (startup.context?.scope!==scope || recorder.scope!==scope)) { stop(); return false; }
+      opening = owner ? startup : null;
+      return true;
+    }
     const second = await session();
     if (closed || second===null) return false;
     if (second!==owner || (owner && recorder?.scope!==initial)) { stop(); return false; }
@@ -396,6 +412,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
 
   const suspend = () => {
     generation++;
+    opening = null;
     checking = true;
     inFlight = null;
     cover(true);
@@ -466,8 +483,8 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     }
     return null;
   };
-  // Only the initial, read-only snapshot is batched. Nothing reaches history,
-  // storage or the page until every response is followed by a fresh owner check.
+  // Initial reads come from a single bound session or from independent
+  // requests followed by an owner check. Later pages always check afresh.
   const archivesPath = '/api/data-records?site=gk&kind=conversation&limit=200';
   const operationsPath = cursor => '/api/learning-operations?siteKey=gk&limit=100&after=' + cursor;
   function applyArchives(res) {
@@ -494,8 +511,20 @@ export async function openWorkspace({ready, invalidate, refresh}) {
       refresh();
     }
   }
+  function applyInitial({progress,conversation,events,operations},needPosition) {
+    applyArchives(conversation);
+    for (const page of operations) if (!applyPage(page)) break;
+    if (!progress?.items || (needPosition && !events?.records)) history.partial = true;
+    return {progress, events};
+  }
   async function loadInitial(needPosition) {
     if (!signed || history.loading || checking || !same()) return null;
+    if (opening) {
+      const startup = opening;
+      opening = null;
+      try { return applyInitial(startup,needPosition); }
+      finally { finishRead(); }
+    }
     const n = generation;
     const valid = () => n===generation && same() && !checking;
     history.loading = true;
@@ -524,10 +553,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
       }
       const [progress, archives, events] = await other;
       if (!valid() || !await confirm() || !valid()) { history.partial = true; return null; }
-      applyArchives(archives);
-      for (const page of ops) if (!applyPage(page)) break;
-      if (!progress?.items || (needPosition && !events?.records)) history.partial = true;
-      return {progress, events};
+      return applyInitial({progress,conversation:archives,events,operations:ops},needPosition);
     } finally {
       if (controller) clearTimeout(timer);
       finishRead();

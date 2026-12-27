@@ -146,6 +146,7 @@ function workspaceFixture() {
     },
     async api(path, options){if (f.api) return f.api(path, options); throw {status:f.status};}
   };
+  f.identity=events.BdfzIdentity;
   events.localStorage={getItem:key=>values.get(key),setItem:(key,v)=>values.set(key,v)};
   const context=vm.createContext({window:events,document,location:{href:'https://example.test/'},crypto,
     setTimeout:(fn,n)=>{timers.set(fn,n);return fn;},clearTimeout:id=>timers.delete(id)});
@@ -153,6 +154,83 @@ function workspaceFixture() {
   f.start=()=>context.openWorkspace({invalidate:()=>{f.cleared++;},refresh(){}});
   return f;
 }
+function startupFixture() {
+  const f=workspaceFixture();
+  f.snapshot={
+    current:()=>!f.stale,
+    session:{authenticated:true,user:{slug:f.owner}},
+    context:{scope:f.scope,schemaVersion:'bdfz-learning-operation-v1'},
+    progress:{items:[{siteKey:'gk'}]},conversation:{records:[{siteKey:'gk'}]},events:{records:[]},
+    operations:[0,1,2,3].map(n=>({items:['one','other'].map(scope=>({siteKey:'gk',operation:{scope,action:'answer.save',n}})),nextCursor:n+1})),
+  };
+  f.taken=0;f.resumed=0;
+  f.identity.takePracticeStartup=site=>{f.taken++;f.site=site;return Promise.resolve(f.snapshot);};
+  f.recorder.prepareWorkspace=s=>{f.presented=s;return f.recorder.prepare();};
+  f.recorder.resume=async()=>{f.resumed++;};
+  return f;
+}
+test('a single startup binds the recorder, history and progress without later reusing identity',async()=>{
+  const f=startupFixture(),paths=[];
+  f.api=async path=>{paths.push(path);return {items:[],nextCursor:null};};
+  const w=await f.start();
+  assert(w.active()&&w.signed);assert.equal(f.presented,f.snapshot);
+  assert.equal(f.site,'gk');assert.equal(f.taken,1);assert.equal(f.resumed,1);
+  assert(!w.history.operations.length && !w.history.archives.length);
+  const data=await w.loadInitial(true);
+  assert.equal(data.progress,f.snapshot.progress);assert.equal(data.events,f.snapshot.events);
+  assert.equal(w.history.archives.length,1);
+  assert.deepEqual(Array.from(w.history.operations,op=>op.n),[0,1,2,3]);
+  assert.equal(f.calls,0);assert.deepEqual(paths,[]);
+  f.stale=true; // the one-use startup is gone; later reads and writes must check independently
+  await w.load();assert.equal(w.history.after,null);assert.equal(f.calls,1);
+  assert.deepEqual(paths,['/api/learning-operations?siteKey=gk&limit=100&after=4']);
+  assert(await w.confirm());assert.equal(f.calls,2);
+  f.fire('focus');await settle();
+  assert.equal(f.calls,4);assert.equal(f.presented,undefined);assert.equal(f.taken,1);
+});
+test('discard unadopted startup on invalidation, scope drift or marker change',async()=>{
+  for(const reason of ['invalid','recorder','logout','switch']){
+    const f=startupFixture(), w=await f.start();
+    if(reason==='invalid')f.stale=true;
+    if(reason==='recorder')f.recorder.scope=null;
+    if(reason==='logout')f.fire('bdfz:session-invalidated');
+    if(reason==='switch')f.marker('changed');
+    assert.equal(await w.loadInitial(true),null,reason);
+    assert(!w.active()&&f.main.inert&&!w.history.operations.length&&!w.history.archives.length);
+  }
+  const f=startupFixture();f.scope='two';
+  assert.equal(await f.start(),null);assert(!f.values.size&&!f.resumed);
+});
+test('suspension discards the startup and foreground reacquires owner, scope and private pages',async()=>{
+  const f=startupFixture(), w=await f.start(),paths=[];
+  f.api=async path=>{paths.push(path);return {items:[],records:[],nextCursor:null};};
+  f.document.hidden=true;f.fire('visibilitychange');f.stale=true;
+  assert(!w.active());assert.equal(await w.loadInitial(true),null);
+  f.document.hidden=false;f.fire('visibilitychange');await settle();
+  assert(w.active());assert.equal(f.presented,undefined);
+  const data=await w.loadInitial(true);
+  assert.equal(f.calls,3);assert.equal(paths.length,4);assert.equal(f.taken,1);
+  assert(!data.progress.items.length&&!w.history.operations.length);
+});
+test('guest startup, unsupported backend, transport retry and rejection remain distinct',async()=>{
+  const g=startupFixture();g.snapshot={session:{authenticated:false},current:()=>true};
+  const guest=await g.start();
+  assert(!guest.signed&&guest.active());assert(!g.presented&&!g.calls&&!g.resumed);
+  const old=startupFixture();old.snapshot=null;
+  assert((await old.start()).active());assert.equal(old.calls,2);
+  const retry=startupFixture();retry.snapshot=Promise.reject(new TypeError('offline'));
+  const pending=retry.start();await settle();
+  assert(!retry.values.size&&!retry.calls);retry.expire(800);
+  assert((await pending).signed);assert.equal(retry.taken,1);assert.equal(retry.calls,2);
+  const denied=startupFixture();denied.snapshot=Promise.reject({status:403});
+  assert.equal(await denied.start(),null);assert(!denied.values.size&&!denied.calls);
+});
+test('late startup recorder cannot open storage after logout',async()=>{
+  const f=startupFixture(),gate=Promise.withResolvers();f.delay=gate.promise;
+  const pending=f.start();await settle();assert(!f.values.size);
+  f.fire('bdfz:session-invalidated');gate.resolve();
+  assert.equal(await pending,null);assert(!f.resumed&&f.main.inert);
+});
 test('a failed focus check preserves the workspace, modal and draft until the same owner reconnects',async()=>{
   const f=workspaceFixture(),w=await f.start();
   w.drafts.write('answer:q','draft');f.modal.open=true;

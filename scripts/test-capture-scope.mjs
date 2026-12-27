@@ -13,7 +13,7 @@ function page({identityDelay=0,authenticated=true}={}){
   root.BdfzLearningRecords=root.BdfzLearningRecordsFactory.createService(inbox);
   const identity={getSession:async()=>({authenticated}),createLearningRecorder:async()=>({scope:'owner-553',record:async()=>{},flush:async()=>{},retry:async()=>{},close(){}})};
   if(identityDelay===0)root.BdfzIdentity=identity;else setTimeout(()=>{root.BdfzIdentity=identity;},identityDelay);
-  const c={window:root,setTimeout,Date,Promise};vm.createContext(c);vm.runInContext(helper,c);
+  const c={window:root,workspace:null,setTimeout,Date,Promise};vm.createContext(c);vm.runInContext(helper,c);
   return {root,rows,ready:c.readyCaptureScope};
 }
 test('a first ask made before the identity SDK loaded is captured with the student scope',async()=>{
@@ -96,4 +96,33 @@ test('verified workspace preparation waits for context, never local queue recove
   await assert.rejects(sync,/storage failed/);
   assert.equal(s.scope,'owner-553');
   assert.ok(states.includes('needs_attention'));
+});
+
+test('the SDK receives the exact startup only for the initial recorder and never on return',async()=>{
+  const p=page(), calls=[], startup={current:()=>true};
+  const s=p.root.BdfzLearningRecords;
+  const create=p.root.BdfzIdentity.createLearningRecorder;
+  p.root.BdfzIdentity.createLearningRecorder=options=>{calls.push(options);return create(options);};
+  await s.prepareWorkspace(startup);
+  s.invalidate();
+  await s.prepareWorkspace();
+  assert.equal(calls.length,2);
+  assert.equal(calls[0].siteKey,'gk');assert.equal(calls[0].practiceStartup,startup);
+  assert.equal(calls[1].practiceStartup,undefined);
+});
+
+test('a confirmed guest keeps unattributed records locally without checking again or adopting a login',async()=>{
+  const root={document:{currentScript:{dataset:{siteKey:'gk'}}}},rows=[];
+  let calls=0;
+  root.BdfzIdentity={getSession:async()=>{calls++;return {authenticated:true};}};
+  vm.runInNewContext(recorderSource,root);
+  root.BdfzLearningRecords.manageLifecycle();
+  const s=root.BdfzLearningRecords=root.BdfzLearningRecordsFactory.createService({
+    add:async row=>{rows.push(row);return true;},
+  });
+  const ready=vm.runInNewContext(helper+';readyCaptureScope',{window:root,workspace:{signed:false}});
+  const captureScope=await ready();
+  assert.equal(captureScope,null);
+  await s.record(s.build('question.exposure',{}, {captureScope}));
+  assert.equal(rows.length,1);assert.equal(rows[0].scope,null);assert.equal(calls,0);
 });

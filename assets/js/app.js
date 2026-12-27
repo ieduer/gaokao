@@ -173,6 +173,7 @@ function detailedMessage(role,content,captureScope=window.BdfzLearningRecords?.s
 // ask then captured a null scope and stayed unattributed for good (the recorder never adopts ownerless rows).
 // A focus event also re-identifies the recorder. Wait for it, bounded; a signed-out reader stays unattributed.
 async function readyCaptureScope(timeoutMs=4000) {
+ if(workspace && !workspace.signed)return null;
  const service=window.BdfzLearningRecords;
  if(!service)return null;
  if(service.scope)return service.scope;
@@ -451,9 +452,29 @@ function adoptCatalog(catalog) {
   state.byId = new Map(state.data.map((rec) => [rec.id, rec]));
 }
 
+// Overlap one public paper with a pending sign-in. Don't read the previous
+// position early or install any records before selecting the actual year.
+let openingPaper;
+function warmDefaultPaper(catalog) {
+  const network = window.navigator?.connection;
+  if (!catalog || workspace || network?.saveData || /2g/.test(network?.effectiveType)) return;
+  const part = catalog.parts.filter(p=>p.year!==9999).sort((a,b)=>b.year-a.year).find(p=>{
+    const rows = catalog.records.filter(row=>row.year===p.year);
+    return rows.length && rows.every(row=>row.paperComplete);
+  }) || catalog.parts[catalog.records[0]?.part]; // same first record fallback as init()
+  if (!part) return;
+  const bytes = verifiedPart(part);
+  openingPaper = {part,bytes};
+  bytes.catch(()=>{ if (openingPaper?.bytes===bytes) openingPaper = null; });
+}
+function fetchPart(part) {
+  const warm = openingPaper;
+  openingPaper = null;
+  return warm?.part.sha256===part.sha256 && warm.part.bytes===part.bytes ? warm.bytes : verifiedPart(part);
+}
 // Part names are content addresses, so a cached copy is reused. The bytes are always checked: a path a
 // newer deployment no longer has is answered with the site HTML and status 200.
-async function fetchPart(part) {
+async function verifiedPart(part) {
   for (const cache of ["force-cache", "reload"]) {
     const res = await fetch(part.path, { cache }).catch(() => null);
     if (!res?.ok) continue;
@@ -2263,7 +2284,7 @@ function initCustomDialog() {
 
 // Only the public, hash-checked paper is available while sign-in is pending.
 // Do not initialize a guest workspace, restore drafts or record this preview.
-function initPaperPreview() {
+function initPaperPreview(pendingCatalog) {
   const panel = $("#paper-preview");
   if (!panel) return;
   const select = $("select", panel), paper = $("article", panel);
@@ -2274,7 +2295,7 @@ function initPaperPreview() {
     paper.textContent = "正在加载真题…";
     try {
       if (!catalog) {
-        catalog = await fetchCatalog();
+        catalog = await pendingCatalog || await fetchCatalog();
         for (const {year} of catalog.parts.filter(p=>p.year!==9999).sort((a,b)=>b.year-a.year)) {
           select.add(new Option(year+" 年", String(year)));
         }
@@ -2312,8 +2333,9 @@ function initPaperPreview() {
 async function init() {
   // Only public bytes may overlap authentication. Adoption reads scoped storage later.
   const catalog = fetchCatalog().catch(() => null);
-  initPaperPreview();
-  const {openWorkspace} = await import('./practice-history.js?v=20261227-batch');
+  catalog.then(warmDefaultPaper);
+  initPaperPreview(catalog);
+  const {openWorkspace} = await import('./practice-history.js?v=20261227-center');
   workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:refreshAfterRead});
   if (!workspace) return;
   state.identityAuthenticated = workspace.signed;

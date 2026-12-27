@@ -52,10 +52,10 @@
       })().catch(error=>{notify({status:'needs_attention',code:error.code||'LEARNING_RECORDING_UNAVAILABLE'});throw error;}).finally(()=>{draining=null;});
       return draining;
     }
-    // openWorkspace checks the owner before and after the authenticated
-    // context request. Standalone callers still need their own session check.
+    // The workspace either presents the SDK's one-use startup or checks the
+    // owner around a separate context request. Standalone calls verify afresh.
     // The workspace starts the two queues via resume() only after verification.
-    async function connect(workspace){
+    async function connect(workspace,practiceStartup){
       if(!ready){const epoch=generation;
         ready=(async()=>{
           const identity=root.BdfzIdentity;
@@ -64,7 +64,7 @@
             const session=await identity.getSession();
             if(!session?.authenticated)throw failure(session?.authenticated===false?'LEARNING_LOGIN_REQUIRED':'LEARNING_SESSION_UNAVAILABLE');
           }
-          const r=await identity.createLearningRecorder({siteKey,onState:notify});
+          const r=await identity.createLearningRecorder({siteKey,onState:notify,practiceStartup});
           if(epoch!==generation){r.close();throw failure('LEARNING_IDENTITY_CHANGED');}
           recorder=r;
           if(!workspace){await drain(r);void r.flush().catch(()=>{});}
@@ -74,7 +74,7 @@
       return ready;
     }
     const prepare=()=>connect(false);
-    const prepareWorkspace=()=>connect(true);
+    const prepareWorkspace=practiceStartup=>connect(true,practiceStartup);
     function build(action,content,context={},options={}){
       const operation={operationId:options.operationId||id(),sessionKey:context.sessionKey,resourceKey:context.resourceKey||`chapter:${context.chapterId}`,resourceVersion:context.resourceVersion||context.manifestVersion||'source-version-unavailable',action,actor:options.actor||'student',status:options.status||'observed',occurredAt:options.occurredAt||new Date().toISOString(),parentOperationId:options.parentOperationId||'',revisesOperationId:options.revisesOperationId||'',content,context:{chapterTitle:context.chapterTitle||'',chapterId:String(context.chapterId||''),interactionType:context.interactionType||'',contentOrigin:options.contentOrigin||'student',sourceVersion:'learning-capture-v1',sourceContext:context.sourceContext||{}},assessment:options.assessment||{}};
       bindings.set(operation,Object.prototype.hasOwnProperty.call(context,'captureScope')?context.captureScope:recorder?.scope||null);
@@ -86,7 +86,8 @@
       try{
         if(!await inbox.add(row))throw failure('LEARNING_OPERATION_LOCAL_CONFLICT');
         notify({status:row.scope?'saved_locally':'unattributed'});
-        void prepare().then(r=>drain(r)).catch(()=>{});
+        // Unowned guest rows are durable but cannot be adopted by a later login.
+        if(row.scope || !managed)void prepare().then(r=>drain(r)).catch(()=>{});
         return {ok:true,queued:true,operationId:row.id,attribution:row.scope?'captured_scope':'unconfirmed'};
       }catch(error){notify({status:'storage_error',code:error.code||'LEARNING_STORAGE_WRITE_FAILED'});throw error;}
     }
