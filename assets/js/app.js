@@ -814,6 +814,10 @@ function renderMaterialWithAnnotations(text, materialKey, allAnnos, qIndex) {
  * 渲染：原文 / 题目 / 工作区
  * ======================================================= */
 function renderRecord(rec) {
+  // Only the published corpus and its year collections may remain visible on return.
+  // Clear the flag before rendering any user-written assignment.
+  const reader = $("#reader");
+  reader.dataset.publicPaper = "false";
   const passage = $("#passage");
   const questions = $("#questions");
   const toolbar = $("#reader-toolbar");
@@ -833,6 +837,7 @@ function renderRecord(rec) {
   const firstQ = displayQuestions[0]?.qIndex || 1;
   if (window.matchMedia("(max-width: 820px)").matches) $("#source-block").open = false;
   selectQuestion(lastQ || firstQ, { skipScroll: true });
+  reader.dataset.publicPaper = String(recordContentVersion.has(rec) || rec.isExam===true);
 }
 
 function renderPassageBody(passage, rec, annos, {readOnly=false}={}) {
@@ -2335,7 +2340,7 @@ async function init() {
   const catalog = fetchCatalog().catch(() => null);
   catalog.then(warmDefaultPaper);
   initPaperPreview(catalog);
-  const {openWorkspace} = await import('./practice-history.js?v=20261227-center');
+  const {openWorkspace} = await import('./practice-history.js?v=20261228-return');
   workspace = await openWorkspace({ready:readyCaptureScope,invalidate:clearPractice,refresh:refreshAfterRead});
   if (!workspace) return;
   state.identityAuthenticated = workspace.signed;

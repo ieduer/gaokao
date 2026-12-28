@@ -179,8 +179,11 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     if (!same() || !checking) return Promise.resolve(!closed);
     return new Promise(resolve => { resumeOpening = resolve; });
   };
-  let reopenDialog;
-  const cover = value => {
+  let reopenDialog, restoreField;
+  const cover = (value, returning = false) => {
+    if (returning && document.activeElement?.matches?.('#main textarea, #main input, #custom-dialog textarea, #custom-dialog input')) {
+      restoreField = document.activeElement;
+    }
     // A modal makes everything outside it inert, including the reconnect button.
     if (value) {
       const modal = document.querySelector?.('#custom-dialog[open], #print-dialog[open]');
@@ -189,10 +192,13 @@ export async function openWorkspace({ready, invalidate, refresh}) {
         modal.close();
       }
     }
-    notice.classList?.toggle('practice-locked', value);
+    // Default to hiding everything. On return CSS can reveal only the public
+    // reader and static labels. The entire practice remains inert until verified.
+    notice.classList?.toggle('practice-locked', value && !returning);
+    notice.classList?.toggle('practice-returning', returning);
     for (const node of document.querySelectorAll('#main,#catalog,#catalog-backdrop,#custom-dialog,.site-header')) {
       node.inert = value;
-      node.style.visibility = value ? 'hidden' : '';
+      node.style.visibility = value && !(returning && node.classList?.contains('site-header')) ? 'hidden' : '';
     }
     // A recorder failure is a separate problem. Never offer a save as an identity retry.
     if (sync?.style) sync.style.display = value ? 'none' : '';
@@ -200,10 +206,15 @@ export async function openWorkspace({ready, invalidate, refresh}) {
       reopenDialog.showModal();
       reopenDialog = null;
     }
+    if (!value && restoreField) {
+      if (restoreField.isConnected && document.activeElement===document.body) restoreField.focus({preventScroll:true});
+      restoreField = null;
+    }
   };
   const stop = () => {
     if (closed) return;
     closed = true;
+    restoreField = null;
     opening = null;
     resumeOpening?.(false);
     resumeOpening = null;
@@ -222,10 +233,10 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     message.append(link);
     if (markerValue===undefined) wake?.();
   };
-  const pause = action => {
+  const pause = (action, slow = false) => {
     if (closed) return;
     checking = true;
-    cover(true);
+    cover(true, markerValue!==undefined);
     retry = action;
     notice.hidden = false;
     if (markerValue===undefined) {
@@ -234,7 +245,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
         : '暂时连不上练习，请保留原页面。';
       if (preview) preview.hidden = false;
     } else {
-      message.textContent = '暂时无法确认登录状态，练习已保留。请检查网络后重试。';
+      message.textContent = slow ? '连接较慢，练习已保留。' : '暂时无法恢复练习，请检查网络后重试。';
     }
     const button = document.createElement('button');
     button.id = 'practice-retry';
@@ -248,7 +259,7 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     if (!retry || closed || document.hidden) return;
     const action = retry;
     retry = null;
-    message.textContent = '正在确认登录状态…';
+    if (markerValue===undefined) message.textContent = '正在打开练习…';
     action();
   }
   cover(true);
@@ -285,7 +296,8 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     } finally { clearTimeout(timer); }
   };
   const sessionOwner = s => s?.authenticated === true ? s.user?.slug || null : s?.authenticated === false ? '' : null;
-  const session = async () => sessionOwner(await bounded(()=>window.BdfzIdentity?.getSession?.(), markerValue===undefined ? 12000 : 6000));
+  // Opening and returning tolerate the full SDK deadline. Keep the shorter write guard.
+  const session = async () => sessionOwner(await bounded(()=>window.BdfzIdentity?.getSession?.(), checking ? 12000 : 6000));
   // Give an already running preparation time to finish. Never fall back to an
   // anonymous workspace (or broadcast a guest marker) on an inconclusive read.
   const readScope = startup => bounded(async () => {
@@ -410,12 +422,17 @@ export async function openWorkspace({ready, invalidate, refresh}) {
   markerValue = signed ? scope : 'guest';
   try { storage?.setItem(markerKey, markerValue); } catch {}
 
+  let focusedReturn = false;
   const suspend = () => {
+    if (closed) return;
+    focusedReturn = false;
     generation++;
     opening = null;
     checking = true;
     inFlight = null;
-    cover(true);
+    notice.hidden = true;
+    message.textContent = '';
+    cover(true, true);
   };
   async function verify(n) {
     const current = () => n===generation && same();
@@ -448,27 +465,34 @@ export async function openWorkspace({ready, invalidate, refresh}) {
     suspend();
     const n = generation;
     retry = null;
-    notice.hidden = false;
-    message.textContent = '正在确认登录状态…';
     if (signed) recorder.invalidate();
     else if (recorder?.scope) { stop(); return; }
     // A slow check may still succeed. Offer a retry without destroying its result.
     const slow = setTimeout(()=>{
-      if (n===generation) pause(()=>{ inFlight = null; resume(); });
+      if (n===generation) pause(()=>{ inFlight = null; resume(); }, true);
     }, 4000);
     inFlight = verify(n).then(ok=>{
       if (closed || n!==generation || document.hidden) return;
-      if (ok) reveal();
-      else pause(resume);
+      if (ok) {
+        focusedReturn = document.hasFocus?.() === true;
+        reveal();
+      } else pause(resume);
     }).finally(()=>{
       clearTimeout(slow);
       if (n===generation) inFlight = null;
     });
   }
+  // Visibility, pageshow and focus can describe the same return, even after
+  // verification finishes. A real departure always disarms this deduplication.
+  function foreground() {
+    if (closed || document.hidden || (focusedReturn && !checking && same())) return;
+    resume();
+  }
+  window.addEventListener('blur', ()=>{ focusedReturn = false; });
   window.addEventListener('pagehide', suspend);
-  window.addEventListener('pageshow', e=>{ if(e.persisted) resume(); });
-  window.addEventListener('focus', resume);
-  document.addEventListener('visibilitychange', ()=>document.hidden ? suspend() : resume());
+  window.addEventListener('pageshow', e=>{ if(e.persisted) foreground(); });
+  window.addEventListener('focus', foreground);
+  document.addEventListener('visibilitychange', ()=>document.hidden ? suspend() : foreground());
   if (document.hidden) suspend(); else reveal();
   const history = {operations:[], archives:[], progress:new Map(), after:0, partial:false, loading:false};
   const read = async path => {

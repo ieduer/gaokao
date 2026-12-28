@@ -1340,6 +1340,35 @@ body.catalog-open .catalog-backdrop {
   padding-top: 18vh;
   background: var(--bg);
 }
+/* Keep public text in place while the private workspace is hidden and inert. */
+#practice-notice.practice-returning ~ #main #reader[data-public-paper="true"],
+#practice-notice.practice-returning ~ #main .workpad-header,
+#practice-notice.practice-returning ~ #main .user-answer > .block-label {
+  visibility: visible;
+}
+#practice-notice.practice-returning ~ #main .user-answer {
+  position: relative;
+}
+#practice-notice.practice-returning ~ #main .user-answer::after {
+  content: "";
+  visibility: visible;
+  position: absolute;
+  inset: 2.25rem 0 auto;
+  height: 8rem;
+  border: 1px solid var(--border-soft);
+  background: var(--surface-2);
+}
+#practice-notice.practice-returning:not([hidden]) {
+  position: fixed;
+  z-index: 100;
+  bottom: max(1rem, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(28rem, calc(100% - 2rem));
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 4px 18px #0001;
+}
 #paper-preview { max-width: 48rem; margin: 1rem auto; }
 #paper-preview summary { padding: .65rem; font-weight: 700; cursor: pointer; text-decoration: underline; text-underline-offset: .25em; }
 #paper-preview select { padding: .4rem; color: inherit; background: var(--surface); font: inherit; }

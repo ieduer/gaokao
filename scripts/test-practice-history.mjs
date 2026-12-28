@@ -460,3 +460,51 @@ test('background startup waits for foreground ownership and unblocks safely on l
     assert.equal(w.active(),!logout);
   }
 });
+
+test('one foreground return stays quiet, protects drafts and ignores a late paired focus',async()=>{
+  const f=workspaceFixture(), w=await f.start();
+  f.document.hasFocus=()=>true;
+  const classes=new Set();
+  f.notice.classList={toggle:(k,v)=>v?classes.add(k):classes.delete(k)};
+  w.drafts.write('answer:q','retained');
+  const calls=f.calls;
+  f.fire('blur');f.document.hidden=true;f.fire('visibilitychange');
+  assert.ok(!w.active() && f.main.inert && f.main.style.visibility==='hidden');
+  let finish;
+  f.delay=new Promise(r=>finish=r);
+  f.document.hidden=false;f.fire('visibilitychange');await settle();
+  assert.ok(f.notice.hidden && classes.has('practice-returning') && !classes.has('practice-locked'));
+  assert.equal(await w.confirm(),false);
+  f.fire('focus');finish();await settle();
+  f.fire('focus');await settle();
+  assert.equal(f.calls-calls,2);
+  assert.ok(w.active() && !f.main.inert && !classes.has('practice-returning'));
+  assert.equal(w.drafts.current('answer:q').text,'retained');
+  f.fire('blur');f.owner='other';f.fire('focus');await settle();
+  assert.equal(f.cleared,1);
+  assert.ok(!w.active() && classes.has('practice-locked') && !classes.has('practice-returning'));
+});
+
+test('a visible but unfocused tab must still recheck on actual window focus',async()=>{
+  const f=workspaceFixture(), w=await f.start();
+  f.document.hasFocus=()=>false;
+  f.document.hidden=true;f.fire('visibilitychange');
+  f.document.hidden=false;f.fire('visibilitychange');await settle();
+  assert.ok(w.active());
+  f.document.hasFocus=()=>true;f.scope='other';f.fire('focus');await settle();
+  assert.equal(f.cleared,1);assert.ok(!w.active());
+});
+
+test('a slow return offers reconnect and still accepts the original session beyond six seconds',async()=>{
+  const f=workspaceFixture(), w=await f.start();
+  let finish;
+  f.onSession=()=>new Promise(r=>{finish=r;});
+  f.fire('focus');await settle();
+  assert.ok(f.notice.hidden && f.main.inert);
+  f.expire(4000);
+  assert.equal(f.notice.child.id,'practice-retry');
+  assert.equal([...f.timers.values()].includes(6000),false);
+  assert.ok([...f.timers.values()].includes(12000));
+  f.onSession=null;finish();await settle();
+  assert.ok(w.active() && f.notice.hidden && !f.main.inert);
+});
