@@ -292,11 +292,6 @@ function recordLabel(rec) {
   return `${rec.year === 9999 ? "样卷" : rec.year + " 年"} ${rec.typeLabel || rec.key}`;
 }
 
-function recordSubtitle(rec) {
-  if (!rec?.topic) return "";
-  return rec.topic.split("\n")[0].slice(0, 80);
-}
-
 function questionLabel(rec, qIndex) {
   return `${recordLabel(rec)} · 第 ${qIndex} 题`;
 }
@@ -505,17 +500,20 @@ function loadPart(part) {
 
 // If a part no longer verifies because a deploy replaced it, the newer catalog is adopted for further
 // loads; parts from two versions are never mixed inside one year.
-async function ensureYear(year) {
+async function ensureYear(year, navigation = contentStore.navigation) {
   let refreshed = false;
-  while (contentStore.catalog) {
+  while (contentStore.catalog && navigation === contentStore.navigation) {
     const part = contentStore.catalog.parts.find((p) => p.year === Number(year));
     if (!part || contentStore.loaded.get(part.year) === part.sha256) return;
     try {
       await loadPart(part);
     } catch (error) {
+      if (navigation !== contentStore.navigation) return;
       if (refreshed) throw error;
       refreshed = true;
       const latest = await fetchCatalog();
+      // A different selection may already have installed a newer collection.
+      if (navigation !== contentStore.navigation) return;
       if (latest.contentVersion === contentStore.catalog.contentVersion) throw error;
       adoptCatalog(latest);
       buildCatalog($("#catalog-search")?.value || "");
@@ -1572,7 +1570,7 @@ function buildYearExam(year) {
 async function loadForSelection(year) {
   const navigation = ++contentStore.navigation;
   try {
-    await ensureYear(year);
+    await ensureYear(year, navigation);
   } catch (err) {
     if (navigation === contentStore.navigation) flashStatus(`题目加载失败：${err.message}`);
     return false;

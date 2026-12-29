@@ -173,7 +173,8 @@ input {
   text-decoration: none;
 }
 
-.brand strong {
+.brand h1 {
+  margin: 0;
   flex: 0 0 auto;
   font-size: 1.08rem;
   letter-spacing: .05em;
